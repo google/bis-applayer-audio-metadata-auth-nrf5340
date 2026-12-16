@@ -1,0 +1,29 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * USB audio out (-DFILE_SUFFIX=usb): a stereo 16-bit microphone at 16 kHz, the
+ * rate of the ABISA broadcasts. A stream at a lower rate is upsampled by the
+ * decoder; set sample-rate-hz to 48000 to play 24, 32 or 48 kHz streams too.
+ */
+
+&zephyr_udc0 {
+	eb_mic: eb_mic {
+		compatible = "usb-audio-mic";
+		feature-mute; /* required by the binding; the host's mute isn't applied */
+		channel-l;
+		channel-r;
+		sample-rate-hz = <16000>;
+	};
+};

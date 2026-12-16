@@ -1,0 +1,65 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+sample:
+  name: abisa assistant
+  description: ABISA LE Audio Broadcast Assistant verifier and BASS earbud gate
+common:
+  sysbuild: true
+  platform_allow:
+    - nrf5340dk/nrf5340/cpuapp
+  integration_platforms:
+    - nrf5340dk/nrf5340/cpuapp
+  tags:
+    - abisa
+    - assistant
+    - bluetooth
+    - sysbuild
+tests:
+  abisa.assistant.default:
+    build_only: true
+  abisa.assistant.prod_key:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_TEST_KEY=n
+      - CONFIG_ABISA_EXTRA_TRUSTED_KEY="7cc4760b45c99ebed3232ff5dabd30a76250d07bd468e7d53bd2d0b1988397ce"
+  abisa.assistant.custom_company_id:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_COMPANY_ID=0x1234
+  abisa.assistant.no_gate:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_ASST_GATE=n
+      - CONFIG_ABISA_ASST_TEST_LOSS=n
+      - CONFIG_ABISA_ASST_TRACE=n
+  abisa.assistant.usb_audio:
+    build_only: true
+    extra_args:
+      - FILE_SUFFIX=usb
+  abisa.assistant.debug:
+    build_only: true
+    extra_configs:
+      - CONFIG_ASSERT=y
+      - CONFIG_RESET_ON_FATAL_ERROR=n
+      - CONFIG_STACK_SENTINEL=y
+      - CONFIG_HW_STACK_PROTECTION=y
+      - CONFIG_THREAD_ANALYZER=y
+  abisa.assistant.hil:
+    harness: pytest
+    tags:
+      - abisa
+      - assistant
+      - hil
+    timeout: 60

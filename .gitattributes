@@ -1,0 +1,5 @@
+# Enforce consistent line endings across Windows, macOS, and Linux clones.
+*.sh text eol=lf
+*.py text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

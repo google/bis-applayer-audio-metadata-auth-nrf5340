@@ -1,0 +1,126 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+mainmenu "abisa assistant"
+
+rsource "../common/Kconfig.abisa"
+
+config ABISA_ASST_TARGET_NAME
+	string "Broadcast Name substring to sync to (empty: any ABISA-capable broadcast)"
+	default "abisa TX"
+
+config ABISA_ASST_PA_TIMEOUT_MS
+	int "PA sync timeout"
+	range 100 163840
+	default 4000
+
+config ABISA_ASST_BIG_TIMEOUT_MS
+	int "BIG sync timeout"
+	range 100 163840
+	default 4000
+
+config ABISA_ASST_SCAN_STALL_MS
+	int "Restart a scan that has seen no advertising report for this long"
+	range 1000 600000
+	default 10000
+	help
+	  The scan watchdog: a scan that sees no advertising report at all for
+	  this long is restarted, and the controller is asked for its version;
+	  if it returns an HCI error status (why=controller), or if
+	  CONFIG_ABISA_ASST_SCAN_STALL_REBOOT consecutive stalls occur without
+	  any report, the assistant cold-reboots. If the controller stops
+	  answering HCI commands altogether, Zephyr's HCI core asserts after
+	  10 s and CONFIG_RESET_ON_FATAL_ERROR=y resets the chip immediately
+	  after LOG_PANIC(). A target in view whose PA sync can't be created
+	  for this long also restarts the scan (3 times in a row: reboot).
+
+config ABISA_ASST_SCAN_STALL_REBOOT
+	int "Reboot after this many consecutive scan stalls without a report (0: off)"
+	range 0 1000
+	default 6
+	help
+	  A controller whose scanner stops emitting advertising reports can
+	  still answer HCI version queries, so restarting the scan never
+	  recovers it. On this many consecutive stalled scan checks without any
+	  advertising report (default 6, about 60 s at 10000ms per check), the
+	  assistant cold-reboots to reset both cores. Also caps consecutive
+	  bt_le_scan_start() failures (both non-EBUSY errors and -EBUSY when
+	  the earbud gate is not initiating a connection) at 10x this count
+	  (about 60 s). Set to 0 to disable the no-report and scan-start-error
+	  reboot caps (for example in a shielded RF chamber with 0 ambient BLE
+	  traffic); pa=create_stuck still reboots after 3 consecutive failed
+	  cycles when a target is in view.
+
+config ABISA_ASST_TEST_LOSS
+	bool "Assistant-side loss injection (abisa rxdrop), for channel-stress tests"
+	default y
+
+config ABISA_ASST_GATE
+	bool "BASS Broadcast Assistant earbud gate"
+	default y
+
+config ABISA_ASST_BUDS_NAME
+	string "Optional name substring of earbuds to offer in addition to BASS UUID advertisers"
+	default ""
+	help
+	  Discovery always matches connectable advertisers exposing the BASS
+	  service UUID (0x184F). When non-empty, advertisers whose GAP name
+	  contains this substring are also offered during abisa buds scan.
+
+config ABISA_ASST_TRACE
+	bool "Allow the window-hash trace (abisa trace on)"
+	default y
+
+config ABISA_ASST_USB_AUDIO
+	bool "USB audio out: the left channel as a gated earbud, the right continuous"
+	depends on USB_DEVICE_AUDIO && ABISA_ASST_GATE && FPU
+	help
+	  Decode the stream being verified with liblc3 and play it to a USB host
+	  as a stereo microphone on the nRF5340's own USB port. The right
+	  channel is the received audio; the left channel is the same audio as
+	  an earbud gated by this assistant would play it (the earbud model in
+	  logic/src/abisa_earbud.c). Build with -DFILE_SUFFIX=usb, which applies
+	  boards/<board>_usb.conf and boards/<board>_usb.overlay.
+
+if ABISA_ASST_USB_AUDIO
+
+config ABISA_ASST_AUDIO_TARGET_MS
+	int "Audio buffer the USB output steers to (ms)"
+	range 20 100
+	default 40
+
+config ABISA_ASST_AUDIO_LINK_MS
+	int "Earbud model: a write from the gate reaches the earbud after (ms)"
+	range 0 2000
+	default 50
+
+config ABISA_ASST_AUDIO_JOIN_MS
+	int "Earbud model: BIG sync after a BIGInfo report (ms)"
+	range 0 2000
+	default 20
+
+config ABISA_ASST_AUDIO_GRAB_KB
+	int "RAM for RTT channel 1 captures/streaming (abisa audio grab / abisa stream), in KB"
+	range 32 256
+	default 160
+	help
+	  Captures of the stereo output as sent: 16-bit for up to KB/64 s at
+	  16 kHz, mu-law for twice as long. Also reused as a ping-pong ring for
+	  continuous 500ms stereo mu-law streaming (abisa stream on|off). Both
+	  go out on RTT channel 1, for tools/rtt_bridge.py --data and
+	  tools/abisa_grab.py.
+
+endif # ABISA_ASST_USB_AUDIO
+
+source "Kconfig.zephyr"

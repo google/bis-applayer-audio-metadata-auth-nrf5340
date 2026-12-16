@@ -1,0 +1,198 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+mainmenu "abisa broadcaster"
+
+rsource "../common/Kconfig.abisa"
+
+config ABISA_TX_BROADCAST_NAME
+	string "Broadcast Name"
+	default "abisa TX"
+	help
+	  Broadcast Name advertised in the Broadcast Audio Announcement. Use
+	  distinct names when running multiple broadcasters side by side.
+
+config ABISA_TX_BROADCAST_ID
+	hex "Broadcast ID (0: a random one at each boot)"
+	range 0 0xffffff
+	default 0
+	help
+	  A fixed Broadcast ID keeps the broadcast recognisable across reboots
+	  and reflashes. Receivers remember the newest timestamp per Broadcast
+	  ID to catch replays, so with a fixed ID keep ABISA_TX_RESUME on: the
+	  timestamps and counters then never go back across reboots.
+
+config ABISA_TX_RESUME
+	bool "Keep payload timestamps and counters climbing across reboots"
+	depends on SETTINGS
+	default y if ABISA_TX_BROADCAST_ID != 0
+	help
+	  Saves limits in flash that nothing the broadcaster sends before its
+	  next save will reach, and starts at them after a restart (src/resume.c,
+	  abisa_tx_resume_limits()). Saves come at boot, then after gaps of 10 s,
+	  60 s and 300 s, every ABISA_TX_RESUME_S after that, and sooner when
+	  faults move the counter ahead of the clock. Until a save succeeds in a
+	  boot, hashing stays off. Erasing the settings partition (west flash
+	  --recover or --erase, or nrfutil device erase --all) loses the limits:
+	  the next boot starts at ABISA_TX_TS_FIRST, and receivers that still
+	  remember the ID should be reset (abisa reset).
+
+config ABISA_TX_RESUME_S
+	int "Longest gap between ABISA_TX_RESUME saves, in seconds"
+	depends on ABISA_TX_RESUME
+	range 60 3600
+	default 1800
+	help
+	  A restart moves the timestamp on by at most the current gap plus
+	  5 s, and the counter by the payloads of the gap plus 4 s, plus 65:
+	  a boot shorter than 10 s by 15 s and 135, a long one by 1805 s and
+	  9085 at the default and 5 payloads per second. The counter jump
+	  stays within 30000, which at 5 payloads per second allows up to
+	  5983 s; longer gaps are cut to that.
+
+config ABISA_TX_TS_FIRST
+	hex "Timestamp base when nothing is saved yet"
+	depends on ABISA_TX_RESUME
+	range 0 0x60000000
+	default 0x40000000
+	help
+	  Firmware that counts timestamps from boot never gets near 2^30 s
+	  (34 years), so starting there after an erase is still ahead of what
+	  it sent. It stays well below 2^31 (at most 0x60000000 leaves 17 years
+	  of seconds), so a receiver that reads timestamps as signed 32-bit
+	  numbers still sees them climb.
+
+config ABISA_TX_NUM_BIS
+	int "BISes (B)"
+	default 1
+	range 1 2
+
+config ABISA_TX_HASHES_PER_BIS
+	int "Hashes per BIS in each payload (N)"
+	default 4
+	range 1 24 if ABISA_TX_NUM_BIS = 1
+	range 1 11 if ABISA_TX_NUM_BIS = 2
+	help
+	  Hashes per BIS in each periodic advertising payload. While the ABISA
+	  v1 format allows up to 43 total hashes (B x N <= 43), an unchained
+	  AUX_SYNC_IND carrying the 35-octet BIGInfo ACAD leaves 218 octets for
+	  AdvData (BASE + ABISA AD + 1 octet for the malformed len+1 test),
+	  capping unchained TX at 24 (B=1) or 11 (B=2).
+
+config ABISA_TX_PA_INTERVAL_MS
+	int "Periodic advertising interval [ms]"
+	default 100
+	range 10 1000
+	help
+	  The interval at boot unless "abisa pa <ms>" saved another one (in
+	  settings); "abisa pa default" goes back to this one. Bluetooth counts
+	  the interval in 1.25ms units, so it is rounded to the nearest unit.
+
+config ABISA_TX_POWER_DBM
+	int "Radio output power [dBm]"
+	default 3
+	range -40 3
+	help
+	  The output power at boot unless "abisa txpower <dBm>" saved another
+	  level (in settings); "abisa txpower default" goes back to this one.
+	  It applies to the advertising set (extended and periodic advertising)
+	  and to the BIG. The nRF5340's radio covers -40 to +3 dBm in steps;
+	  the controller takes the nearest level it supports. The network core
+	  starts at +3 dBm (sysbuild/ipc_radio/prj.conf) until the app applies
+	  this level.
+
+config ABISA_TX_SPACING_MS
+	int "Minimum time between PA writes [ms]"
+	default 100
+	range 0 10000
+
+config ABISA_TX_QUEUE_DEPTH
+	int "SDUs kept queued in the controller"
+	default 2
+	range 2 3
+
+config ABISA_TX_SENT_LAG
+	int "SDUs whose completion the controller keeps back while idle"
+	default 1
+	range 0 1
+	help
+	  With the SoftDevice Controller (NCS v2.9.0), an SDU's sent callback
+	  comes only once the next SDU has been sent: when the broadcaster
+	  stops sending, one SDU stays in flight. Late slips (abisa fault slip
+	  late) count the queue as drained at this level and time their empty
+	  events from there; 0 is for a controller that completes every SDU
+	  right after its event.
+
+config ABISA_TX_CTLR_DEPTH
+	int "SDUs the controller still sends after their completions"
+	default 10
+	range 0 50
+	help
+	  The controller's own pipeline. Measured on the nRF5340 DK with NCS
+	  v2.9.0: a suspend of s ms puts (s - 100) / 10 empty events on air, so
+	  10 SDUs (100ms) go out after the broadcaster stops. Late slips and
+	  suspends hold that much longer, so that the empty events they ask for
+	  reach the air. To measure it, run abisa fault suspend 0.2 and count
+	  the empty events at a receiver.
+
+config ABISA_TX_SLIP_PHASE_US
+	int "Where a late slip's refill lands, from the drain completion [us]"
+	default -5000
+	range -9999 9999
+	help
+	  A late slip refills (pipeline + n) SDU intervals plus this after the
+	  completion that drained the queue, to land between two events. The
+	  SoftDevice Controller completes just before an event: with +5000,
+	  slip late n put n + 1 empty events on air; with -5000, n.
+
+choice ABISA_TX_SIGNAL
+	prompt "Default test signal"
+	default ABISA_TX_SIGNAL_VARIED
+
+config ABISA_TX_SIGNAL_VARIED
+	bool "varied: melody over an LFSR noise floor, no 5-frame window repeats"
+
+config ABISA_TX_SIGNAL_TONE
+	bool "tone: identical frames"
+
+config ABISA_TX_SIGNAL_SILENCE
+	bool "silence"
+
+config ABISA_TX_SIGNAL_PATTERN
+	bool "pattern: 500ms burst and silence, frames repeat every 50"
+
+endchoice
+
+config ABISA_TX_TONE_HZ
+	int "Tone frequency for tone and pattern [Hz]"
+	default 1000
+	range 1 7900
+
+config ABISA_TX_SYNC_EVERY
+	int "Read the controller's TX sync every N completions (TX slip monitor), 0 for off"
+	default 5
+	range 0 100
+
+config ABISA_TX_LOG_FRAMES
+	bool "Log a T FRM line per frame from boot"
+
+config ABISA_TX_THREAD_PRIO
+	int "TX thread priority (cooperative when negative)"
+	default -14
+
+config ABISA_TX_WRITER_PRIO
+	int "PA writer thread priority"
+	default 5
+
+source "Kconfig.zephyr"

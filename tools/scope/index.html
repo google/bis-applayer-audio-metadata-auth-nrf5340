@@ -1,0 +1,204 @@
+<!--
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Real-time Dual-Scope oscilloscope viewer and controller for ABISA on Nordic nRF5340 DKs over Web Serial and Web Audio.">
+  <title>ABISA Dual-Scope · nRF5340 DK Live Viewer</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Top Connection & Session Bar -->
+    <header id="topBar" class="toolbar top-bar" aria-label="Scope connections and recording controls">
+      <div class="bar-group brand-group">
+        <h1 class="app-title">ABISA Scope</h1>
+        <div class="segmented" role="group" aria-label="Operating mode">
+          <button id="btnModeDual" class="seg-btn active" type="button" title="Broadcaster + Broadcast Assistant mode (plus optional 3rd Earbud DK)">DK ↔ DK</button>
+          <button id="btnModeRxOnly" class="seg-btn" type="button" title="Broadcast Assistant mode for another ABISA broadcaster without a TX DK">Assistant-Only</button>
+        </div>
+      </div>
+
+      <div class="bar-group conn-group">
+        <button id="btnConnectTx" class="btn btn-tx" type="button" title="Connect TX Broadcaster nRF5340 DK J-Link VCOM0 (115200 8N1)">
+          <span class="dot" id="dotTx"></span>
+          <span id="lblConnectTx">Connect TX</span>
+        </button>
+        <button id="btnConnectRx" class="btn btn-rx" type="button" title="Connect Broadcast Assistant (BA) nRF5340 DK J-Link VCOM0 (115200 8N1)">
+          <span class="dot" id="dotRx"></span>
+          <span id="lblConnectRx">Connect Assistant</span>
+        </button>
+        <button id="btnConnectEb" class="btn btn-eb" type="button" title="Optional 3rd DK: Connect Earbud Emulator (EB) nRF5340 DK J-Link VCOM0 (115200 8N1)">
+          <span class="dot" id="dotEb"></span>
+          <span id="lblConnectEb">Connect Earbud</span>
+        </button>
+        <button id="btnSwapPorts" class="btn btn-ghost" type="button" title="Swap or auto-fix mismatched serial port roles">Swap</button>
+        <button id="btnReconnect" class="btn btn-ghost" type="button" title="Reconnect previously granted serial ports (TX, Assistant, Earbud)">Reconnect</button>
+
+        <span class="divider" aria-hidden="true"></span>
+
+        <select id="selAudioDevice" class="select-input audio-select" aria-label="Assistant USB Audio input device" title="Select Broadcast Assistant USB Audio device (abisa assistant audio)">
+          <option value="">Audio: Auto (abisa assistant audio)</option>
+        </select>
+        <button id="btnConnectAudio" class="btn btn-audio" type="button" title="Capture Assistant stereo USB audio (Right = Raw Audio, Left = BA-Emulated Earbud)">
+          <span class="dot" id="dotAudio"></span>
+          <span id="lblConnectAudio">USB Audio</span>
+        </button>
+        <button id="btnConnectEbAudio" class="btn btn-eb hidden" type="button" title="Capture 3rd DK Earbud Emulator USB Audio (abisa earbud audio) for Lane A4">
+          <span class="dot" id="dotEbAudio"></span>
+          <span id="lblConnectEbAudio">EB Audio</span>
+        </button>
+
+        <span class="divider" aria-hidden="true"></span>
+
+        <button id="btnDemo" class="btn btn-demo" type="button" title="Run built-in real-time ABISA Demo Simulator (no hardware required)">Demo Sim</button>
+        <label id="wrapAutoShowcase" class="toggle-chip hidden" title="Automatically cycle Alter45, Replay, and Freeze faults in Demo mode">
+          <input id="chkAutoShowcase" type="checkbox">
+          <span>Auto-Cycle</span>
+        </label>
+        <label class="btn btn-ghost file-btn" title="Replay saved TX, Assistant, and/or Earbud .log files (1-3 files)">
+          <span>Load Logs</span>
+          <input id="inputLogFiles" type="file" accept=".log,.txt" multiple hidden>
+        </label>
+      </div>
+
+      <div class="bar-group util-group">
+        <select id="selMonitor" class="select-input monitor-select" aria-label="Headphone monitor routing" title="Route live USB audio to PC headphones or speakers">
+          <option value="mute">Monitor: Muted</option>
+          <option value="stereo">Monitor: Stereo (L=EB, R=Raw)</option>
+          <option value="left">Monitor: Earbud</option>
+          <option value="right">Monitor: Raw Audio</option>
+        </select>
+        <input id="rngVolume" class="vol-slider" type="range" min="0" max="100" value="70" aria-label="Monitor volume" title="Headphone monitor volume">
+
+        <button id="btnPause" class="btn btn-ghost" type="button" title="Pause/Resume scrolling (Space)">Pause</button>
+        <button id="btnRecord" class="btn btn-rec" type="button" title="Record 1920x1080 WebM video (+ live stereo audio if connected)">● Rec</button>
+        <button id="btnDrawer" class="btn btn-ghost" type="button" title="Toggle raw TX / Assistant / Earbud serial log and shell console">Console</button>
+        <button id="btnPresent" class="btn btn-ghost" type="button" title="Toggle clean 16:9 Presentation Mode (F)">Full</button>
+      </div>
+    </header>
+
+    <!-- Non-blocking Notice Banner -->
+    <div id="noticeBanner" class="notice-banner hidden" role="status" aria-live="polite">
+      <span id="noticeText"></span>
+      <button id="btnCloseNotice" class="notice-close" type="button" aria-label="Dismiss notice">×</button>
+    </div>
+
+    <!-- Main 16:9 Oscilloscope Canvas Stage -->
+    <main class="stage" aria-label="Live Dual-Scope Oscilloscope">
+      <div class="canvas-frame">
+        <canvas id="scopeCanvas" width="1920" height="1080"></canvas>
+      </div>
+    </main>
+
+    <!-- Bottom Interactive TX / BA / optional EB Hardware Control Dock -->
+    <section id="controlDock" class="toolbar control-dock" aria-label="Broadcaster, Broadcast Assistant, and Earbud live controls">
+      <div id="txControlGroup" class="dock-section dock-tx">
+        <span class="dock-tag tag-tx">TX</span>
+        <button id="btnFaultAlter45" class="btn btn-danger" type="button" title="Inject 3s audio alteration fault (abisa fault alter45 3) [Key: 1]">Alter45 3s</button>
+        <button id="btnFaultReplay" class="btn btn-orange" type="button" title="Inject 5 PA replay payloads (abisa fault replay 10 5) [Key: 2]">Replay</button>
+        <button id="btnFaultFreeze" class="btn btn-amber" type="button" title="Freeze PA writes for 6s (abisa fault freeze 6) [Key: 3]">Freeze 6s</button>
+        <button id="btnFaultClear" class="btn btn-ghost" type="button" title="Clear active TX faults (abisa fault clear) [Key: 0]">Clear</button>
+
+        <span class="divider" aria-hidden="true"></span>
+
+        <select id="selSignal" class="select-input compact-select" aria-label="TX test signal" title="TX LC3 audio test signal">
+          <option value="varied">Signal: Varied</option>
+          <option value="tone 440">Signal: Tone 440 Hz</option>
+          <option value="silence">Signal: Silence</option>
+        </select>
+        <select id="selPaInterval" class="select-input compact-select" aria-label="TX PA interval" title="TX Periodic Advertising interval">
+          <option value="100">PA: 100ms</option>
+          <option value="110">PA: 110ms</option>
+          <option value="200">PA: 200ms</option>
+        </select>
+        <button id="btnTxHashToggle" class="btn btn-tx-subtle" type="button" title="Toggle ABISA signing (abisa hash on|off)">Hash: ON</button>
+      </div>
+
+      <div class="dock-section dock-rx">
+        <span class="dock-tag tag-rx">BA</span>
+        <button id="btnRxGateToggle" class="btn btn-rx-subtle" type="button" title="Enable/disable earbud deauth gate (abisa gate on|off)">Gate: ON</button>
+        <button id="btnRxHashesOn" class="btn btn-ghost" type="button" title="Enable per-payload hex hash logs (abisa log hashes on)">Hashes ON</button>
+        <button id="btnRxMeterOn" class="btn btn-ghost" type="button" title="Enable 100ms serial audio level meter fallback (abisa audio meter on)">Meter ON</button>
+        <button id="btnRxReset" class="btn btn-ghost" type="button" title="Reset Assistant counts and replay memory (abisa reset)">Reset</button>
+
+        <span class="divider" aria-hidden="true"></span>
+
+        <form id="formTarget" class="target-form">
+          <input id="inputTarget" class="text-input target-input" type="text" placeholder='Target: "abisa TX" or hex BID' aria-label="Assistant broadcast target">
+          <button class="btn btn-rx-subtle" type="submit" title="Set Assistant scan target (name substring, 6-hex ID, or 'any')">Set Target</button>
+        </form>
+      </div>
+
+      <div id="ebControlGroup" class="dock-section dock-eb hidden">
+        <span class="dock-tag tag-eb">EB</span>
+        <button id="btnEbAdvToggle" class="btn btn-eb-subtle" type="button" title="Toggle Earbud connectable advertising (abisa adv on|off)">Adv: ON</button>
+        <button id="btnEbStatus" class="btn btn-ghost" type="button" title="Query Earbud status (abisa status)">Status</button>
+        <button id="btnEbUnpair" class="btn btn-ghost" type="button" title="Delete Earbud bonds and disconnect assistants (abisa unpair)">Unpair</button>
+      </div>
+    </section>
+
+    <!-- Collapsible Raw Serial Console Drawer -->
+    <aside id="consoleDrawer" class="console-drawer hidden" aria-label="Raw TX, Assistant, and Earbud serial logs and shell input">
+      <div class="drawer-header">
+        <span class="drawer-title">Live Serial Console &amp; Shell</span>
+        <div class="drawer-actions">
+          <select id="selEbAudioDevice" class="select-input audio-select hidden" aria-label="Earbud USB Audio input device" title="Select 3rd DK Earbud USB Audio device (abisa earbud audio)">
+            <option value="">EB Audio: Auto (abisa earbud audio)</option>
+          </select>
+          <label class="toggle-chip" title="Show all serial ports instead of filtering to SEGGER J-Link (VID 0x1366)">
+            <input id="chkAllPorts" type="checkbox">
+            <span>Show all USB serial ports</span>
+          </label>
+          <button id="btnDownloadLogs" class="btn btn-ghost" type="button">Export Logs</button>
+          <button id="btnClearConsole" class="btn btn-ghost" type="button">Clear View</button>
+          <button id="btnCloseDrawer" class="btn btn-ghost" type="button">Close</button>
+        </div>
+      </div>
+      <div id="drawerPanes" class="drawer-panes">
+        <div class="log-pane">
+          <div class="pane-head pane-head-tx">TX Broadcaster Console</div>
+          <pre id="txLogView" class="log-view"></pre>
+          <form id="formTxCmd" class="cmd-form">
+            <input id="inputTxCmd" class="text-input cmd-input" type="text" placeholder="TX shell command (e.g. abisa status, abisa fault alter 2)..." autocomplete="off">
+            <button class="btn btn-tx" type="submit">Send</button>
+          </form>
+        </div>
+        <div class="log-pane">
+          <div class="pane-head pane-head-rx">Broadcast Assistant (BA) Console</div>
+          <pre id="rxLogView" class="log-view"></pre>
+          <form id="formRxCmd" class="cmd-form">
+            <input id="inputRxCmd" class="text-input cmd-input" type="text" placeholder="Assistant shell command (e.g. abisa status, abisa target any)..." autocomplete="off">
+            <button class="btn btn-rx" type="submit">Send</button>
+          </form>
+        </div>
+        <div id="ebLogPane" class="log-pane hidden">
+          <div class="pane-head pane-head-eb">Earbud Emulator (EB) Console</div>
+          <pre id="ebLogView" class="log-view"></pre>
+          <form id="formEbCmd" class="cmd-form">
+            <input id="inputEbCmd" class="text-input cmd-input" type="text" placeholder="Earbud shell command (e.g. abisa status, abisa adv on|off, abisa unpair)..." autocomplete="off">
+            <button class="btn btn-eb" type="submit">Send</button>
+          </form>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

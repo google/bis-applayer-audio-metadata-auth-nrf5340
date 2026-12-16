@@ -1,0 +1,39 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+config ABISA_ASST_TARGET_NAME
+	string "Broadcast Name substring to sync to"
+	default "abisa TX"
+
+config ABISA_ASST_PA_TIMEOUT_MS
+	int "PA sync timeout"
+	range 100 163840
+	default 4000
+
+config ABISA_ASST_BIG_TIMEOUT_MS
+	int "BIG sync timeout"
+	range 100 163840
+	default 4000
+
+config ABISA_ASST_SCAN_STALL_MS
+	int "Scan stall timeout"
+	range 1000 600000
+	default 10000
+
+config ABISA_ASST_SCAN_STALL_REBOOT
+	int "Consecutive scan stalls before reboot (0: off)"
+	range 0 1000
+	default 6
+
+source "Kconfig.zephyr"

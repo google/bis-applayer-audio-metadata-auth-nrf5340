@@ -1,0 +1,83 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+mainmenu "abisa earbud"
+
+config ABISA_EB_LOCATION
+	hex "Audio location (PACS Sink Audio Locations)"
+	default 0x0
+	range 0x0 0x0fffffff
+	help
+	  The earbud's channel, as a bitfield of Bluetooth audio locations:
+	  0x1 front left, 0x2 front right, 0x0 (the default) mono. Among the
+	  BISes an assistant asks for, the earbud prefers those for this
+	  location (or without one); with 0x0 it takes the lowest.
+
+config ABISA_EB_MAX_BIS
+	int "BISes to sync at most"
+	range 1 2
+	default 1
+	help
+	  The earbud decodes and measures the lowest BIS it syncs; more BISes
+	  are received and counted only.
+
+config ABISA_EB_PA_TIMEOUT_MS
+	int "PA sync timeout [ms]"
+	range 100 163840
+	default 4000
+
+config ABISA_EB_PAST_WAIT_MS
+	int "Wait this long for PAST after a SyncInfo request, then scan [ms]"
+	range 100 60000
+	default 3000
+
+config ABISA_EB_SCAN_MS
+	int "Scan this long for the PA, then report Failed [ms]"
+	range 1000 60000
+	default 10000
+
+config ABISA_EB_STAT_MS
+	int "Audio stat line period while streaming [ms] (0: off)"
+	range 0 600000
+	default 5000
+
+config ABISA_EB_USB_AUDIO
+	bool "USB audio out: the earbud's audio as a USB microphone"
+	depends on USB_DEVICE_AUDIO && FPU
+	help
+	  Play the decoded audio to a USB host on the nRF5340's own USB port
+	  ("nRF USB" on the DK), as a 16-bit stereo microphone with the
+	  earbud's audio on both channels, at the rate of the eb_mic node
+	  (16 kHz). Silent while the earbud is out of the BIG. Build with
+	  -DFILE_SUFFIX=usb, which applies boards/<board>_usb.conf and
+	  boards/<board>_usb.overlay.
+
+config ABISA_EB_RTT_STREAM
+	bool "Continuous RTT channel 1 audio stream (abisa stream on|off)"
+	depends on USE_SEGGER_RTT && FPU
+	select CRC
+	help
+	  Stream continuous 500ms mono mu-law chunks at 16 kHz on SEGGER RTT
+	  channel 1 using the PGRB/PGRE framing (tools/abisa_grab.py and
+	  tools/rtt_bridge.py --data). Uses an independent PCM ring and 1 kHz
+	  clock so USB audio stays unaffected, emitting zeroed silence while
+	  the BIG is stopped to keep captures time-aligned.
+
+config ABISA_EB_AUDIO_TARGET_MS
+	int "Audio buffer the USB/RTT output steers to [ms]"
+	depends on ABISA_EB_USB_AUDIO || ABISA_EB_RTT_STREAM
+	range 20 100
+	default 40
+
+source "Kconfig.zephyr"

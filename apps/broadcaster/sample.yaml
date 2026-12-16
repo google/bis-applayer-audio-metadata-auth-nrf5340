@@ -1,0 +1,68 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+sample:
+  name: abisa broadcaster
+  description: ABISA LE Audio broadcast source with fault injection
+common:
+  sysbuild: true
+  platform_allow:
+    - nrf5340dk/nrf5340/cpuapp
+  integration_platforms:
+    - nrf5340dk/nrf5340/cpuapp
+  tags:
+    - abisa
+    - broadcaster
+    - bluetooth
+    - sysbuild
+tests:
+  abisa.broadcaster.default:
+    build_only: true
+  abisa.broadcaster.prod_key:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_TEST_KEY=n
+  abisa.broadcaster.custom_company_id:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_COMPANY_ID=0x1234
+  abisa.broadcaster.two_bis:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_TX_NUM_BIS=2
+      - CONFIG_ABISA_TX_HASHES_PER_BIS=4
+  abisa.broadcaster.lab:
+    build_only: true
+    extra_args:
+      - FILE_SUFFIX=lab
+  abisa.broadcaster.no_stats:
+    build_only: true
+    extra_configs:
+      - CONFIG_THREAD_RUNTIME_STATS=n
+  abisa.broadcaster.debug:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_TX_SIGNAL_PATTERN=y
+      - CONFIG_ABISA_TX_LOG_FRAMES=y
+      - CONFIG_ASSERT=y
+      - CONFIG_STACK_SENTINEL=y
+      - CONFIG_HW_STACK_PROTECTION=y
+      - CONFIG_THREAD_ANALYZER=y
+  abisa.broadcaster.hil:
+    harness: pytest
+    tags:
+      - abisa
+      - broadcaster
+      - hil
+    timeout: 60

@@ -1,0 +1,42 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Options shared by the ABISA apps. Source from an app's Kconfig before Kconfig.zephyr.
+
+config ABISA_COMPANY_ID
+	hex "Bluetooth SIG Company ID in the ABISA Manufacturer Specific Data AD"
+	range 0x0000 0xFFFF
+	default 0xFFFF
+	help
+	  16-bit Bluetooth SIG Company Identifier written into octets 2..3 of
+	  the Manufacturer Specific Data AD (little-endian) and matched by the
+	  assistant. Defaults to 0xFFFF (Bluetooth SIG reserved internal and
+	  interoperability test ID); set this to your assigned Company ID for
+	  product or vendor-specific interoperability builds. The all-zero
+	  0xFFFF AD remains the hashing-off placeholder.
+
+config ABISA_TEST_KEY
+	bool "Trust (assistant) or sign with (broadcaster) the ABISA test key"
+	default y
+	help
+	  The ABISA test key pair, for interoperability in test builds. It is
+	  public: a signature with it proves nothing about who sent a broadcast.
+	  On by default; turn it off in any build that must authenticate the
+	  sender, and configure a real key.
+
+config ABISA_EXTRA_TRUSTED_KEY
+	string "An extra trusted Ed25519 public key (64 hex digits), or empty"
+	default ""
+	help
+	  Assistant only: an additional trusted public key, in hex.

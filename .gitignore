@@ -1,0 +1,8 @@
+build/
+build_*/
+twister-out*/
+out/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
