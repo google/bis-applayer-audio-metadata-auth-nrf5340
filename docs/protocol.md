@@ -35,6 +35,13 @@ the BASE). All multi-octet integers are **little-endian**.
 
 Because `AD_Length` is 1 octet (`<= 255`), `B · N <= 43` (max `254` octets).
 
+> **Planned change (`Lag`):** The `Lag` field is planned to be dropped in the next protocol
+> version. With a fast Host broadcaster keeping 2 SDUs queued in the Controller, `Lag` clamps to
+> `0` (`0x8000`) on almost every payload and cannot capture the 0–1 PA interval wait after
+> `HCI LE Set Periodic Advertising Data (0x203F)`. The verifier already works without `Lag` via
+> its learned soft lag and wide-window fallback ([verifier.md](verifier.md#placement)), leaving
+> `Lag` useful only for narrowing first-payload search in periodic audio or on slow broadcasters.
+
 ## 2. Cryptographic Primitives
 
 ### 2.1 5-Frame Window Hash (AES-128-CMAC)

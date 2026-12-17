@@ -8,11 +8,14 @@ portable verifier rules, see [verifier.md](verifier.md).
 
 | Context | File | Owns |
 | :--- | :--- | :--- |
-| **BT RX callbacks** | `apps/assistant/src/sync.c`, `gate.c` | Scan reports, PA reports, BIG/ISO SDU receive callbacks, BASS GATT callbacks (never runs crypto) |
+| **BT RX callbacks** (coop prio 8) | `apps/assistant/src/sync.c`, `gate.c` | Scan reports, PA reports, BIG/ISO SDU receive callbacks, BASS GATT callbacks (`K_NO_WAIT` copy, never runs crypto) |
 | **System workqueue** | `apps/assistant/src/sync.c`, `gate.c` | Scan start/restart, BIG sync/terminate, scan watchdog, BASS `add_src`/`mod_src`/`PAST` GATT calls |
 | **Verifier thread** (`asst_thread`, prio 5) | `apps/assistant/src/asst_pipe.c` | Boot crypto KATs, `abisa_verifier`, `abisa_gate`, SDU (`32`) and PA (`4`) queue drain, 10 s `A STAT` |
-| **Audio threads** (`-DFILE_SUFFIX=usb`) | `apps/assistant/src/audio_out.c` | `liblc3` decode, `abisa_earbud` gated left-channel model, USB audio out, RTT ch1 capture/stream |
+| **Audio threads** (`-DFILE_SUFFIX=usb`, `dec_thread` prio 3) | `apps/assistant/src/audio_out.c` | `liblc3` decode (preempts verifier), `abisa_earbud` gated left-channel model, USB audio out, RTT ch1 capture/stream |
 | **Shell** (`uart:~$` / `rtt:~$`) | `apps/assistant/src/shell_asst.c` | `abisa ...` control commands and status queries |
+
+See [architecture.md](architecture.md#radio-and-cpu-scheduling-pa-vs-bis-and-lc3) for how RF
+scheduling on the Network core and Application-core priorities separate PA, BIS, and LC3 work.
 
 ## Target selection and scan watchdog
 

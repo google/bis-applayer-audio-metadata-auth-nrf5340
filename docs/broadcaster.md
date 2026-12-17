@@ -35,7 +35,8 @@ the firmware and `sim/`.
 
 - **Lag:** Slots completed after the newest hashed frame at PA write time (0 if not yet sent,
   clamped to `0x7FFF`). Bit 15 is set unless `abisa lag off` (which sets the field to 0). With 2
-  SDUs queued, lag is usually 0 (`lag=8000`).
+  SDUs queued, lag is usually 0 (`lag=8000`); `Lag` is planned to be dropped in the next protocol
+  version (see [protocol.md](protocol.md#1-ad-structure-layout)).
 
 - **Timestamp & counter:** Timestamp is uptime seconds + `ts_base` (resumed base with
   `CONFIG_ABISA_TX_RESUME`, else 0). Counter starts at 0 (or resumed counter) and increments per
@@ -118,7 +119,8 @@ units (e.g. `abisa pa 102` → `102.5ms`).
   the new interval.
 
 - A `200ms` payload hits 2 PA events at `<= 100ms` and 1 up to `200ms`; above `200ms` some payloads
-  never go on air (`abisa pa` warns). Multiples of `10ms` schedule cleanest on SDC.
+  never go on air (`abisa pa` warns). Multiples of `10ms` avoid PA/BIS radio collisions on SDC
+  ([architecture.md](architecture.md#radio-and-cpu-scheduling-pa-vs-bis-and-lc3)).
 
 ## Output power (`abisa txpower`)
 
