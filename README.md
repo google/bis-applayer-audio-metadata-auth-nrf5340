@@ -37,14 +37,28 @@ Demo Sim mode).
 
 ## Demo videos
 
-Companion 1080p30 videos (< 10 MB each) are published on the
-[Releases](https://github.com/google/bis-applayer-audio-metadata-auth-nrf5340/releases) page:
+3 short 1080p30 walkthroughs (< 10 MB each):
 
-| Video | Covers |
-| :--- | :--- |
-| **Protocol explainer** (`abisa_protocol_explainer.mp4`) | Over-the-air AD layout, 5-frame CMAC windows, Ed25519 signing, sliding-window verification, and reactive BASS gating |
-| **Alignment explainer** (`abisa_alignment_explainer.mp4`) | Unaligned join, lag-window search, shift trellis, and how slips, gaps, and loss stay "can't verify" instead of triggering false alerts |
-| **3-DK live Dual-Scope demo** (`abisa_dk_dk_demo.mp4`) | Live Broadcaster (`TX`), Broadcast Assistant (`BA`), and Earbud Emulator (`EB`) DKs in Dual-Scope across clean playback, `alter45`, `replay`, and `freeze` faults |
+<details>
+<summary><strong>1. Protocol explainer</strong> — over-the-air AD layout, 5-frame CMAC windows, Ed25519 signing, sliding-window verification, and reactive BASS gating</summary>
+
+https://github.com/user-attachments/assets/8407ab54-1251-4a13-bfb4-4942eb35c547
+
+</details>
+
+<details>
+<summary><strong>2. Alignment explainer</strong> — unaligned join, lag-window search, shift trellis, and how slips, gaps, and loss stay "can't verify" instead of triggering false alerts</summary>
+
+https://github.com/user-attachments/assets/169df476-9101-4675-9132-d50b3128f37c
+
+</details>
+
+<details>
+<summary><strong>3. 3-DK live Dual-Scope demo</strong> — live Broadcaster (<code>TX</code>), Broadcast Assistant (<code>BA</code>), and Earbud Emulator (<code>EB</code>) DKs in Dual-Scope across clean playback, <code>alter45</code>, <code>replay</code>, and <code>freeze</code> faults</summary>
+
+https://github.com/user-attachments/assets/67294558-fda3-4324-8505-35e2726e0b34
+
+</details>
 
 ## Repository layout
 
