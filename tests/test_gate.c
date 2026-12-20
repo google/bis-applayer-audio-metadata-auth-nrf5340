@@ -602,6 +602,140 @@ static void test_reauth_streak(void)
 	CHECK(E.g.authenticated);
 }
 
+/*
+ * The version 2 coverage credit: at 0 (1 s of audio played without a verified
+ * hash) the buds are deauthenticated, and they stay so while it is 0.
+ */
+static void test_credit(void)
+{
+	int ops;
+
+	env_init(NULL);
+	setup_playing(0);
+	ops = total(0);
+	/* The credit going down is nothing. */
+	for (uint8_t credit = 10; credit >= 1; credit--) {
+		abisa_gate_credit(&E.g, credit, E.now);
+		cant_verify();
+	}
+	CHECK(E.g.authenticated);
+	CHECK_EQ(total(0), ops);
+	CHECK_EQ(count_log("deauth"), 0);
+
+	/* 0 deauthenticates, once. */
+	abisa_gate_credit(&E.g, 0, E.now);
+	CHECK(!E.g.authenticated);
+	CHECK_EQ(E.g.deauths, 1);
+	CHECK_LOG("act=deauth bud=- why=credit n=1");
+	CHECK_LOG("act=deauth bud=0 src=1 bis=0");
+	CHECK_PENDING(0, MOD, 0);
+	fake_ok(0);
+	CHECK_EQ(E.g.bud[0].bis_reported, 0);
+	abisa_gate_credit(&E.g, 0, E.now);
+	step(5000);
+	CHECK_EQ(E.g.deauths, 1);
+	CHECK_EQ(E.bud[0].calls[MOD], 1);
+
+	/* Verified payloads while it is still 0 don't re-authenticate... */
+	verified(5);
+	CHECK(!E.g.authenticated);
+	CHECK_EQ(E.bud[0].calls[MOD], 1);
+	/* ...the credit coming back doesn't by itself... */
+	abisa_gate_credit(&E.g, 1, E.now);
+	CHECK(!E.g.authenticated);
+	/* ...but the next verified payload does: the streak has been kept. */
+	verified(1);
+	CHECK(E.g.authenticated);
+	CHECK_EQ(E.g.reauths, 1);
+	CHECK_LOG("act=reauth bud=- why=verified n=1");
+	CHECK_PENDING(0, MOD, MASK);
+	fake_ok(0);
+	CHECK_EQ(E.g.bud[0].bis_reported, MASK);
+
+	/* Out again: a payload that can't verify resets the streak as ever. */
+	abisa_gate_credit(&E.g, 0, E.now);
+	CHECK(!E.g.authenticated);
+	CHECK_LOG("act=deauth bud=- why=credit n=2");
+	fake_ok(0);
+	abisa_gate_credit(&E.g, 2, E.now);
+	verified(2);
+	cant_verify();
+	verified(2);
+	CHECK(!E.g.authenticated);
+	verified(1);
+	CHECK(E.g.authenticated);
+	fake_ok(0);
+
+	/* A tamper alert while the credit is out: no second deauthentication... */
+	abisa_gate_credit(&E.g, 0, E.now);
+	fake_ok(0);
+	alert();
+	abisa_gate_payload(&E.g, false, true, E.now);
+	CHECK_EQ(E.g.deauths, 3);
+	CHECK_EQ(pending(0), NONE);
+	/* ...and with the credit back it still takes the usual 3 verified payloads. */
+	abisa_gate_credit(&E.g, 4, E.now);
+	verified(2);
+	CHECK(!E.g.authenticated);
+	verified(1);
+	CHECK(E.g.authenticated);
+	CHECK_EQ(E.g.reauths, 3);
+	fake_ok(0);
+
+	/* A tamper deauthentication is not held by the credit: 10 all along. */
+	abisa_gate_credit(&E.g, 10, E.now);
+	alert();
+	CHECK_LOG("act=deauth bud=- why=alert n=4");
+	fake_ok(0);
+	verified(3);
+	CHECK(E.g.authenticated);
+	fake_ok(0);
+
+	/* The same broadcast lost and regained: still out until the credit says otherwise. */
+	abisa_gate_credit(&E.g, 0, E.now);
+	fake_ok(0);
+	abisa_gate_source(&E.g, false, 0, 0, E.now);
+	source(BID);
+	verified(4);
+	CHECK(!E.g.authenticated);
+	abisa_gate_credit(&E.g, 10, E.now);
+	verified(1);
+	CHECK(E.g.authenticated);
+	fake_ok(0);
+
+	/* A new broadcast starts authenticated, with nothing held over. */
+	abisa_gate_credit(&E.g, 0, E.now);
+	fake_ok(0);
+	source(BID2);
+	CHECK(E.g.authenticated);
+	CHECK_LOG("act=reauth bud=- why=source");
+	CHECK_PENDING(0, ADD, MASK);
+	fake_ok(0);
+	alert();
+	fake_ok(0);
+	verified(3);
+	CHECK(E.g.authenticated);
+
+	/* Without buds the desired state still changes; a bud linking later gets BIS sync 0. */
+	env_init(NULL);
+	source(BID);
+	abisa_gate_credit(&E.g, 0, E.now);
+	CHECK(!E.g.authenticated);
+	CHECK_LOG("act=deauth bud=- why=credit n=1 en=1");
+	link_bud(0);
+	CHECK_PENDING(0, ADD, 0);
+
+	/* A disabled gate keeps the state and writes nothing. */
+	env_init(NULL);
+	setup_playing(0);
+	abisa_gate_enable(&E.g, false, E.now);
+	ops = total(0);
+	abisa_gate_credit(&E.g, 0, E.now);
+	CHECK(!E.g.authenticated);
+	CHECK_LOG("act=deauth bud=- why=credit n=1 en=0");
+	CHECK_EQ(total(0), ops);
+}
+
 static void test_coalescing(void)
 {
 	env_init(NULL);
@@ -1089,6 +1223,7 @@ int main(void)
 	RUN(test_deauth);
 	RUN(test_cant_verify_never_deauths);
 	RUN(test_reauth_streak);
+	RUN(test_credit);
 	RUN(test_coalescing);
 	RUN(test_errors_and_timeouts);
 	RUN(test_relink_while_deauthenticated);

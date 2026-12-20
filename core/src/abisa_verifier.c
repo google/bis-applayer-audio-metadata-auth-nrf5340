@@ -13,9 +13,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Verifier intake: the slot timeline with its window hashes, and the
- * payload-level checks (parse, repeat, signature, Broadcast ID, replay,
- * frozen PA). Placement and frame-level judgement are in abisa_track.c.
+ * Verifier intake: the slot timeline with its version 1 window hashes and
+ * its version 2 raw frames, and the payload-level checks (parse, repeat,
+ * signature, Broadcast ID, replay, frozen PA). Placement and frame-level
+ * judgement are in abisa_track.c (version 1) and abisa_track2.c (version 2).
  */
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,7 @@ void abisa_v_emit(struct abisa_verifier *v, struct abisa_event *ev)
 
 static void fill_payload(struct abisa_event *ev, const struct abisa_payload *p)
 {
+	ev->version = p->f.version;
 	ev->counter = p->f.counter;
 	ev->timestamp = p->f.timestamp;
 	ev->lag_field = p->f.lag_field;
@@ -170,7 +172,7 @@ int abisa_v_win_obs(const struct abisa_verifier *v, uint8_t b, int64_t s, const 
 	bool lost = false, empty = false, unknown = false;
 	int64_t last = v->last_b[b];
 
-	for (int64_t k = s; k < s + (int64_t)ABISA_FRAMES_PER_WINDOW; k++) {
+	for (int64_t k = s; k < s + (int64_t)ABISA_V1_FRAMES_PER_WINDOW; k++) {
 		if (k > last) {
 			continue;
 		}
@@ -190,7 +192,7 @@ int abisa_v_win_obs(const struct abisa_verifier *v, uint8_t b, int64_t s, const 
 	if (unknown) {
 		return OBS_NOFRAMES;
 	}
-	if (s + (int64_t)ABISA_FRAMES_PER_WINDOW - 1 > last) {
+	if (s + (int64_t)ABISA_V1_FRAMES_PER_WINDOW - 1 > last) {
 		return OBS_PENDING;
 	}
 	const struct abisa_slot_entry *e = slot_cget(v, s);
@@ -198,23 +200,23 @@ int abisa_v_win_obs(const struct abisa_verifier *v, uint8_t b, int64_t s, const 
 	if (e == NULL || e->wst[b] != WST_HASHED) {
 		return OBS_NOFRAMES;
 	}
-	return memcmp(e->h[b], hash, ABISA_HASH_LEN) == 0 ? OBS_MATCH : OBS_MISMATCH;
+	return memcmp(e->h[b], hash, ABISA_V1_HASH_LEN) == 0 ? OBS_MATCH : OBS_MISMATCH;
 }
 
 bool abisa_v_win_hash(const struct abisa_verifier *v, uint8_t b, int64_t s,
-		     uint8_t out[ABISA_HASH_LEN])
+		     uint8_t out[ABISA_V1_HASH_LEN])
 {
 	const struct abisa_slot_entry *e = in_history(v, s) ? slot_cget(v, s) : NULL;
 
 	if (e == NULL || e->wst[b] != WST_HASHED) {
 		return false;
 	}
-	memcpy(out, e->h[b], ABISA_HASH_LEN);
+	memcpy(out, e->h[b], ABISA_V1_HASH_LEN);
 	return true;
 }
 
 bool abisa_verifier_window_hash(const struct abisa_verifier *v, uint8_t bis, int64_t slot,
-			       uint8_t out[ABISA_HASH_LEN])
+			       uint8_t out[ABISA_V1_HASH_LEN])
 {
 	if (v == NULL || out == NULL || bis >= v->stream.num_bis) {
 		return false;
@@ -226,7 +228,7 @@ int abisa_v_win_empty(const struct abisa_verifier *v, uint8_t b, int64_t s)
 {
 	int n = 0;
 
-	for (int64_t k = s; k < s + (int64_t)ABISA_FRAMES_PER_WINDOW; k++) {
+	for (int64_t k = s; k < s + (int64_t)ABISA_V1_FRAMES_PER_WINDOW; k++) {
 		const struct abisa_slot_entry *e = in_history(v, k) ? slot_cget(v, k) : NULL;
 
 		n += e != NULL && e->st[b] == ABISA_SDU_EMPTY;
@@ -252,13 +254,13 @@ int64_t abisa_v_min_last(const struct abisa_verifier *v)
 static void hash_window(struct abisa_verifier *v, uint8_t b, int64_t w)
 {
 	struct abisa_slot_entry *we = slot_get(v, w);
-	struct abisa_buf parts[ABISA_FRAMES_PER_WINDOW];
+	struct abisa_buf parts[ABISA_V1_FRAMES_PER_WINDOW];
 	struct abisa_sdu_ring *r = &v->ring[b];
 
 	if (we == NULL) {
 		return;
 	}
-	for (unsigned int k = 0; k < ABISA_FRAMES_PER_WINDOW; k++) {
+	for (unsigned int k = 0; k < ABISA_V1_FRAMES_PER_WINDOW; k++) {
 		int64_t s = w + (int64_t)k;
 		const struct abisa_slot_entry *e = slot_get(v, s);
 		unsigned int ri = (unsigned int)((uint64_t)s & 7u);
@@ -270,12 +272,44 @@ static void hash_window(struct abisa_verifier *v, uint8_t b, int64_t w)
 		parts[k].p = r->data[ri];
 		parts[k].len = r->len[ri];
 	}
-	if (v->cfg.crypto->cmac4(v->cfg.crypto->ctx, parts, ABISA_FRAMES_PER_WINDOW, we->h[b]) !=
+	if (v->cfg.crypto->cmac4(v->cfg.crypto->ctx, parts, ABISA_V1_FRAMES_PER_WINDOW, we->h[b]) !=
 	    0) {
 		we->wst[b] = WST_NONE;
 		return;
 	}
 	we->wst[b] = WST_HASHED;
+}
+
+/* The status of BIS b in slot s, ABISA_SDU_UNKNOWN outside the received history. */
+uint8_t abisa_v_slot_st(const struct abisa_verifier *v, uint8_t b, int64_t s)
+{
+	const struct abisa_slot_entry *e = in_history(v, s) ? slot_cget(v, s) : NULL;
+
+	return e != NULL ? e->st[b] : (uint8_t)ABISA_SDU_UNKNOWN;
+}
+
+/* The entry of slot s for the version 2 credit accounting, or NULL outside the history. */
+struct abisa_slot_entry *abisa_v_slot(struct abisa_verifier *v, int64_t s)
+{
+	return in_history(v, s) ? slot_get(v, s) : NULL;
+}
+
+/*
+ * The raw SDU of BIS b in slot s, kept for version 2: NULL if it wasn't a
+ * frame, was longer than ABISA_V2_MAX_SDU, or is older than
+ * ABISA_V2_RAW_SLOTS slots.
+ */
+const uint8_t *abisa_v_raw(const struct abisa_verifier *v, uint8_t b, int64_t s, uint16_t *len)
+{
+	const unsigned int i = (unsigned int)((uint64_t)s & (ABISA_V2_RAW_SLOTS - 1u));
+
+	if (v->stream_version == ABISA_VERSION_1 || (v->cfg.versions & ABISA_ACCEPT_V2) == 0 ||
+	    abisa_v_slot_st(v, b, s) != ABISA_SDU_VALID || v->last_b[b] == ABISA_NONE ||
+	    s <= v->last_b[b] - (int64_t)ABISA_V2_RAW_SLOTS || v->u.v2.len[b][i] == 0) {
+		return NULL;
+	}
+	*len = v->u.v2.len[b][i];
+	return v->u.v2.raw[b][i];
 }
 
 static void put_status(struct abisa_verifier *v, uint8_t b, int64_t s, enum abisa_sdu_status st,
@@ -290,6 +324,19 @@ static void put_status(struct abisa_verifier *v, uint8_t b, int64_t s, enum abis
 		v->ring[b].slot[ri] = s;
 		v->ring[b].len[ri] = (uint16_t)len;
 		memcpy(v->ring[b].data[ri], sdu, len);
+		/* Version 2 hashes are salted by their payload: keep the raw frame unless
+		 * version 1 currently owns the shared union. */
+		if ((v->cfg.versions & ABISA_ACCEPT_V2) != 0 &&
+		    v->stream_version != ABISA_VERSION_1) {
+			unsigned int vi = (unsigned int)((uint64_t)s & (ABISA_V2_RAW_SLOTS - 1u));
+
+			if (len <= ABISA_V2_MAX_SDU) {
+				v->u.v2.len[b][vi] = (uint16_t)len;
+				memcpy(v->u.v2.raw[b][vi], sdu, len);
+			} else {
+				v->u.v2.len[b][vi] = 0;
+			}
+		}
 	}
 	if (s - 4 >= v->seg_first) {
 		hash_window(v, b, s - 4);
@@ -298,13 +345,25 @@ static void put_status(struct abisa_verifier *v, uint8_t b, int64_t s, enum abis
 
 static int64_t frozen_end(const struct abisa_verifier *v);
 
-static void start_segment(struct abisa_verifier *v, int64_t s)
+static void start_segment(struct abisa_verifier *v, int64_t s, int64_t now_us)
 {
+	/* While the old segment's slots can still be read: settle its coverage credit. */
+	abisa_track2_new_segment(v, s, now_us);
 	v->seg_first = s;
 	v->frozen_evicted_frames = 0;
 	v->frozen_evicted_to = ABISA_NONE;
 	for (uint8_t b = 0; b < ABISA_MAX_BIS; b++) {
 		v->last_b[b] = ABISA_NONE;
+	}
+}
+
+/* A break in the stream: the active tracker closes what it holds and acquires afresh. */
+static void segment_break(struct abisa_verifier *v, int64_t now_us)
+{
+	if (v->stream_version == ABISA_VERSION_1) {
+		abisa_track_segment_break(v, now_us);
+	} else if (v->stream_version == ABISA_VERSION_2) {
+		abisa_track2_segment_break(v, now_us);
 	}
 }
 
@@ -394,17 +453,20 @@ static int64_t map_slot(struct abisa_verifier *v, uint16_t seq, bool ts_valid, u
 		}
 		s = v->latest > INT64_MAX - steps ? INT64_MAX : v->latest + steps;
 	}
-	bool was_started = v->ep_started;
-
+	/*
+	 * Close what is being tracked while the old segment's frames can still
+	 * be read (version 2 judges its pending payloads against them), then
+	 * start the new one.
+	 */
+	if (v->ep_started) {
+		segment_break(v, now_us);
+	}
 	v->ep_started = true;
 	v->ep_seq = seq;
 	v->ep_slot = s;
 	v->ep_ts = ts;
 	v->ep_ts_valid = ts_valid;
-	start_segment(v, s);
-	if (was_started) {
-		abisa_track_segment_break(v, now_us);
-	}
+	start_segment(v, s, now_us);
 	return s;
 }
 
@@ -442,7 +504,11 @@ void abisa_rx_sdu(struct abisa_verifier *v, uint8_t bis, uint16_t seq_num, bool 
 		v->latest = s;
 		v->latest_us = now_us;
 	}
-	abisa_track_frames(v, now_us);
+	if (v->stream_version == ABISA_VERSION_1) {
+		abisa_track_frames(v, now_us);
+	} else if (v->stream_version == ABISA_VERSION_2) {
+		abisa_track2_frames(v, now_us);
+	}
 }
 
 /* ---- PA log ---- */
@@ -546,8 +612,12 @@ bool abisa_v_pa_observed(const struct abisa_verifier *v, int64_t a, int64_t b, i
 
 /* ---- replay memory ---- */
 
-static struct abisa_replay *replay_entry(struct abisa_verifier *v, uint32_t bid, int64_t now_us,
-					bool create)
+/*
+ * The replay memory of one broadcast: an entry per Broadcast ID and payload
+ * version, and for version 2 per trusted key too.
+ */
+static struct abisa_replay *replay_entry(struct abisa_verifier *v, uint32_t bid, uint8_t version,
+					uint8_t key, int64_t now_us, bool create)
 {
 	const int64_t forget = (int64_t)v->cfg.replay_forget_s * 1000000;
 	struct abisa_replay *lru = NULL;
@@ -560,7 +630,10 @@ static struct abisa_replay *replay_entry(struct abisa_verifier *v, uint32_t bid,
 		}
 	}
 	for (unsigned int i = 0; i < ABISA_REPLAY_IDS; i++) {
-		if (v->replay[i].used && v->replay[i].bid == bid) {
+		const struct abisa_replay *e = &v->replay[i];
+
+		if (e->used && e->bid == bid && e->version == version &&
+		    (version != ABISA_VERSION_2 || e->key == key)) {
 			return &v->replay[i];
 		}
 	}
@@ -581,6 +654,8 @@ static struct abisa_replay *replay_entry(struct abisa_verifier *v, uint32_t bid,
 	memset(lru, 0, sizeof(*lru));
 	lru->used = true;
 	lru->bid = bid;
+	lru->version = version;
+	lru->key = version == ABISA_VERSION_2 ? key : 0;
 	return lru;
 }
 
@@ -592,14 +667,16 @@ enum {
 };
 
 /*
- * Only superseded payloads are replays: the newest accepted one may still be
- * on air after we resynced. A payload with a signature we haven't seen, the
- * newest timestamp and a counter that isn't ahead is a restart, not a replay
- * (a replayed payload we never saw would be stale anyway).
+ * Version 1. Only superseded payloads are replays: the newest accepted one
+ * may still be on air after we resynced. A payload with a signature we
+ * haven't seen, the newest timestamp and a counter that isn't ahead is a
+ * restart, not a replay (a replayed payload we never saw would be stale
+ * anyway).
  */
 static int replay_check(struct abisa_verifier *v, const struct abisa_payload *p, int64_t now_us)
 {
-	struct abisa_replay *e = replay_entry(v, p->f.broadcast_id, now_us, false);
+	struct abisa_replay *e =
+		replay_entry(v, p->f.broadcast_id, ABISA_VERSION_1, 0, now_us, false);
 	const uint8_t *sig = abisa_payload_signature(p);
 
 	if (e == NULL || e->n == 0) {
@@ -623,7 +700,8 @@ static int replay_check(struct abisa_verifier *v, const struct abisa_payload *p,
 
 static void replay_update(struct abisa_verifier *v, const struct abisa_payload *p, int64_t now_us)
 {
-	struct abisa_replay *e = replay_entry(v, p->f.broadcast_id, now_us, true);
+	struct abisa_replay *e =
+		replay_entry(v, p->f.broadcast_id, ABISA_VERSION_1, 0, now_us, true);
 
 	if (e->n == 0 || p->f.timestamp >= e->ts_max) {
 		e->ts_max = p->f.timestamp;
@@ -637,6 +715,78 @@ static void replay_update(struct abisa_verifier *v, const struct abisa_payload *
 		e->n++;
 	}
 	e->last_us = now_us;
+}
+
+/*
+ * Version 2, against the newest accepted (Timestamp, Counter) of this
+ * broadcast and key:
+ * - an older timestamp is a replay;
+ * - the same timestamp and counter is a duplicate air copy (RP_REPEAT): not
+ *   a replay, and not a new payload either;
+ * - at the same timestamp, a counter 1..127 ahead (mod 256) is new, and one
+ *   128..255 ahead is a replay;
+ * - a newer timestamp is new.
+ * *advance gets the payloads a new one moves the running payload number on
+ * by: the counter's lead mod 256, or 256 when a newer timestamp comes with
+ * the same counter. The timestamp is a nonce: it is never compared with the
+ * receiver's clock.
+ */
+static int replay_check_v2(struct abisa_verifier *v, const struct abisa_payload *p, uint8_t key,
+			   int64_t now_us, uint32_t *advance)
+{
+	const struct abisa_replay *e =
+		replay_entry(v, p->f.broadcast_id, ABISA_VERSION_2, key, now_us, false);
+
+	*advance = 0;
+	if (e == NULL || !e->have_last) {
+		return RP_NEW;
+	}
+	const uint8_t ahead = (uint8_t)(p->f.counter - e->ctr_max);
+
+	if (p->f.timestamp < e->ts_max) {
+		return RP_REPLAY;
+	}
+	if (p->f.timestamp == e->ts_max) {
+		if (ahead == 0) {
+			return RP_REPEAT;
+		}
+		if (ahead > ABISA_V2_SAME_TS_MAX) {
+			return RP_REPLAY;
+		}
+		*advance = ahead;
+		return RP_NEW;
+	}
+	*advance = ahead != 0 ? ahead : 256u;
+	return RP_NEW;
+}
+
+/* Remember an accepted version 2 payload; returns its running payload number. */
+static int64_t replay_update_v2(struct abisa_verifier *v, const struct abisa_payload *p,
+				uint8_t key, uint32_t advance, int64_t now_us)
+{
+	struct abisa_replay *e =
+		replay_entry(v, p->f.broadcast_id, ABISA_VERSION_2, key, now_us, true);
+
+	if (!e->have_last) {
+		e->run = ((int64_t)1 << 32) + p->f.counter;
+	} else {
+		e->run += advance;
+	}
+	e->ts_max = p->f.timestamp;
+	e->ctr_max = p->f.counter;
+	e->have_last = true;
+	e->last_us = now_us;
+	return e->run;
+}
+
+/* The running payload number of the newest accepted version 2 payload of p's broadcast. */
+static int64_t replay_run_v2(struct abisa_verifier *v, const struct abisa_payload *p, uint8_t key,
+			     int64_t now_us)
+{
+	const struct abisa_replay *e =
+		replay_entry(v, p->f.broadcast_id, ABISA_VERSION_2, key, now_us, false);
+
+	return e != NULL ? e->run : ((int64_t)1 << 32) + p->f.counter;
 }
 
 /* ---- payload intake ---- */
@@ -702,7 +852,7 @@ static void frozen_check(struct abisa_verifier *v, int64_t now_us)
 	if (end == ABISA_NONE) {
 		return;
 	}
-	int64_t thr = (int64_t)ABISA_FRAMES_PER_WINDOW * p->f.hashes_per_bis +
+	int64_t thr = (int64_t)abisa_payload_frames(p) +
 		      2 * ((v->stream.pa_interval_us + iv - 1) / iv) +
 		      ((int64_t)v->cfg.frozen_margin_ms * 1000 + iv - 1) / iv;
 	int64_t from = end + 1;
@@ -734,19 +884,157 @@ static void pa_state_change(struct abisa_verifier *v, uint8_t kind, int64_t now_
 	switch (kind) {
 	case PK_PLACEHOLDER:
 		abisa_v_info(v, ABISA_INFO_HASH_OFF, 0, now_us);
-		abisa_track_segment_break(v, now_us);
+		segment_break(v, now_us);
 		break;
 	case PK_NOT_ABISA:
 		abisa_v_info(v, ABISA_INFO_NO_ABISA, 0, now_us);
-		abisa_track_segment_break(v, now_us);
+		segment_break(v, now_us);
 		break;
 	case PK_UNSUPPORTED:
 		abisa_v_info(v, ABISA_INFO_UNSUPPORTED, 0, now_us);
-		abisa_track_segment_break(v, now_us);
+		segment_break(v, now_us);
 		break;
 	default:
 		break;
 	}
+}
+
+/* The newest accepted payload, for the repeat and frozen-PA checks. */
+static void set_newest(struct abisa_verifier *v, const struct abisa_payload *p, int64_t ctr,
+		       uint8_t key, int64_t t_slot)
+{
+	v->newest = *p;
+	v->newest_ctr = ctr;
+	v->newest_key = key;
+	v->have_newest = true;
+	v->newest_frozen_alerted = false;
+	v->newest_t_slot = t_slot;
+	v->newest_end = ABISA_NONE;
+	v->frozen_evicted_frames = 0;
+	v->frozen_evicted_to = ABISA_NONE;
+}
+
+/*
+ * The stream's payloads changed version (the broadcaster's "abisa proto"):
+ * both trackers start over, and the version 2 coverage credit runs only
+ * while the stream carries version 2.
+ */
+static void stream_version(struct abisa_verifier *v, uint8_t version, int64_t now_us)
+{
+	if (v->stream_version == version) {
+		return;
+	}
+	if (v->stream_version != 0) {
+		abisa_v_info(v, ABISA_INFO_VERSION, version, now_us);
+		segment_break(v, now_us);
+		v->have_newest = false;
+	}
+	if (version == ABISA_VERSION_1) {
+		/* Hand the shared union from raw v2 capture/tracking over to v1. */
+		abisa_track2_activate(v, false, now_us);
+		v->stream_version = ABISA_VERSION_1;
+		memset(&v->u.v1, 0, sizeof(v->u.v1));
+		abisa_track_clear(v);
+	} else {
+		/*
+		 * Cold join (0 -> 2) keeps raw SDUs already buffered in u.v2; a live
+		 * v1 -> v2 switch zeroes u.v2 because v1 trellis used the shared union.
+		 */
+		const bool was_v1 = v->stream_version == ABISA_VERSION_1;
+
+		v->stream_version = ABISA_VERSION_2;
+		if (was_v1) {
+			memset(&v->u.v2, 0, sizeof(v->u.v2));
+			abisa_track2_clear(v);
+		}
+		abisa_track2_activate(v, true, now_us);
+	}
+}
+
+/* A new version 1 payload that passed the signature and Broadcast ID checks. */
+static void rx_payload_v1(struct abisa_verifier *v, const struct abisa_payload *p, uint8_t key,
+			  int64_t t_slot, uint8_t missed, int64_t now_us)
+{
+	int rc = replay_check(v, p, now_us);
+
+	if (rc == RP_REPLAY) {
+		if (!rejected_before(v, ABISA_ALERT_REPLAY, p->ad, p->ad_len)) {
+			abisa_v_alert(v, ABISA_ALERT_REPLAY, p, 0, 0, now_us);
+		}
+		return;
+	}
+	stream_version(v, ABISA_VERSION_1, now_us);
+	if (rc == RP_REPEAT) {
+		/* Seen before we (re)started: still on air, its frames are gone. */
+		v->counts.repeats++;
+		if (!v->have_newest) {
+			set_newest(v, p, ((int64_t)1 << 32) + p->f.counter, key, t_slot);
+		}
+		frozen_check(v, now_us);
+		return;
+	}
+	replay_update(v, p, now_us);
+
+	/* Unwrap the 16-bit counter against the newest accepted payload. */
+	int64_t ctr;
+
+	if (v->have_newest) {
+		int16_t d = (int16_t)(uint16_t)(p->f.counter - v->newest.f.counter);
+
+		if (rc == RP_NEW && d > 0) {
+			ctr = v->newest_ctr + d;
+			if (d > 1) {
+				abisa_v_info(v, ABISA_INFO_COUNTER_JUMP, d - 1, now_us);
+			}
+		} else {
+			abisa_v_info(v, ABISA_INFO_COUNTER_BACK, 0, now_us);
+			abisa_track_segment_break(v, now_us);
+			ctr = v->newest_ctr + 65536 + 1;
+		}
+	} else {
+		ctr = ((int64_t)1 << 32) + p->f.counter;
+	}
+	set_newest(v, p, ctr, key, t_slot);
+	v->counts.payloads++;
+	abisa_track_new(v, p, ctr, t_slot, missed, now_us);
+}
+
+/* A new version 2 payload that passed the signature and Broadcast ID checks. */
+static void rx_payload_v2(struct abisa_verifier *v, const struct abisa_payload *p, uint8_t key,
+			  int64_t t_slot, uint8_t missed, int64_t now_us)
+{
+	uint32_t advance;
+	int rc = replay_check_v2(v, p, key, now_us, &advance);
+
+	if (rc == RP_REPLAY) {
+		if (!rejected_before(v, ABISA_ALERT_REPLAY, p->ad, p->ad_len)) {
+			abisa_v_alert(v, ABISA_ALERT_REPLAY, p, 0, 0, now_us);
+		}
+		return;
+	}
+	stream_version(v, ABISA_VERSION_2, now_us);
+	if (rc == RP_REPEAT) {
+		/*
+		 * A duplicate air copy (the same payload stamped or signed again, or
+		 * one seen before we restarted): not a replay, and nothing new to
+		 * verify.
+		 */
+		v->counts.repeats++;
+		if (!v->have_newest) {
+			set_newest(v, p, replay_run_v2(v, p, key, now_us), key, t_slot);
+		}
+		frozen_check(v, now_us);
+		return;
+	}
+	const bool had_newest = v->have_newest;
+	const int64_t run = replay_update_v2(v, p, key, advance, now_us);
+
+	if (had_newest && advance > 1u) {
+		abisa_v_info(v, ABISA_INFO_COUNTER_JUMP, (int32_t)(advance - 1u), now_us);
+	}
+	set_newest(v, p, run, key, t_slot);
+	v->counts.payloads++;
+	abisa_track2_new(v, p, run, t_slot, missed, now_us);
 }
 
 void abisa_rx_pa(struct abisa_verifier *v, const uint8_t *pa, size_t len, int64_t now_us)
@@ -763,6 +1051,12 @@ void abisa_rx_pa(struct abisa_verifier *v, const uint8_t *pa, size_t len, int64_
 
 	if (r == ABISA_WIRE_OK) {
 		r = abisa_wire_parse(pa + off, alen, &p);
+	}
+	if (r == ABISA_WIRE_OK &&
+	    (v->cfg.versions & (p.f.version == ABISA_VERSION_2 ? ABISA_ACCEPT_V2
+							       : ABISA_ACCEPT_V1)) == 0) {
+		/* A version this verifier is told not to take. */
+		r = ABISA_WIRE_UNSUPPORTED_VERSION;
 	}
 	uint8_t kind;
 
@@ -836,67 +1130,21 @@ void abisa_rx_pa(struct abisa_verifier *v, const uint8_t *pa, size_t len, int64_
 		}
 		return;
 	}
-	int rc = replay_check(v, &p, now_us);
-
-	if (rc == RP_REPLAY) {
-		if (!rejected_before(v, ABISA_ALERT_REPLAY, p.ad, p.ad_len)) {
-			abisa_v_alert(v, ABISA_ALERT_REPLAY, &p, 0, 0, now_us);
-		}
-		return;
-	}
-	if (rc == RP_REPEAT) {
-		/* Seen before we (re)started: still on air, its frames are gone. */
-		v->counts.repeats++;
-		if (!v->have_newest) {
-			v->newest = p;
-			v->newest_ctr = ((int64_t)1 << 32) + p.f.counter;
-			v->have_newest = true;
-			v->newest_frozen_alerted = false;
-			v->newest_t_slot = t_slot;
-			v->newest_end = ABISA_NONE;
-			v->frozen_evicted_frames = 0;
-			v->frozen_evicted_to = ABISA_NONE;
-		}
-		frozen_check(v, now_us);
-		return;
-	}
-	replay_update(v, &p, now_us);
-
-	/* Unwrap the 16-bit counter against the newest accepted payload. */
-	int64_t ctr;
-
-	if (v->have_newest) {
-		int16_t d = (int16_t)(uint16_t)(p.f.counter - v->newest.f.counter);
-
-		if (rc == RP_NEW && d > 0) {
-			ctr = v->newest_ctr + d;
-			if (d > 1) {
-				abisa_v_info(v, ABISA_INFO_COUNTER_JUMP, d - 1, now_us);
-			}
-		} else {
-			abisa_v_info(v, ABISA_INFO_COUNTER_BACK, 0, now_us);
-			abisa_track_segment_break(v, now_us);
-			ctr = v->newest_ctr + 65536 + 1;
-		}
+	if (p.f.version == ABISA_VERSION_2) {
+		rx_payload_v2(v, &p, (uint8_t)k, t_slot, missed, now_us);
 	} else {
-		ctr = ((int64_t)1 << 32) + p.f.counter;
+		rx_payload_v1(v, &p, (uint8_t)k, t_slot, missed, now_us);
 	}
-	v->newest = p;
-	v->newest_ctr = ctr;
-	v->have_newest = true;
-	v->newest_frozen_alerted = false;
-	v->newest_t_slot = t_slot;
-	v->newest_end = ABISA_NONE;
-	v->frozen_evicted_frames = 0;
-	v->frozen_evicted_to = ABISA_NONE;
-	v->counts.payloads++;
-	abisa_track_new(v, &p, ctr, t_slot, missed, now_us);
 }
 
 void abisa_rx_tick(struct abisa_verifier *v, int64_t now_us)
 {
 	if (v->running) {
-		abisa_track_deadlines(v, now_us);
+		if (v->stream_version == ABISA_VERSION_1) {
+			abisa_track_deadlines(v, now_us);
+		} else if (v->stream_version == ABISA_VERSION_2) {
+			abisa_track2_deadlines(v, now_us);
+		}
 	}
 }
 
@@ -904,12 +1152,20 @@ void abisa_rx_tick(struct abisa_verifier *v, int64_t now_us)
 
 int abisa_verifier_init(struct abisa_verifier *v, const struct abisa_verifier_cfg *cfg)
 {
-	if (cfg->crypto == NULL || cfg->crypto->cmac4 == NULL ||
-	    cfg->crypto->ed25519_verify == NULL || cfg->num_keys > ABISA_MAX_KEYS) {
+	const uint8_t versions = cfg->versions != 0 ? cfg->versions
+						    : (ABISA_ACCEPT_V1 | ABISA_ACCEPT_V2);
+
+	if (cfg->crypto == NULL || cfg->crypto->ed25519_verify == NULL ||
+	    cfg->num_keys > ABISA_MAX_KEYS ||
+	    (versions & ~(ABISA_ACCEPT_V1 | ABISA_ACCEPT_V2)) != 0 ||
+	    ((versions & ABISA_ACCEPT_V1) != 0 && cfg->crypto->cmac4 == NULL) ||
+	    ((versions & ABISA_ACCEPT_V2) != 0 && cfg->crypto->sha256_8 == NULL)) {
 		return -1;
 	}
 	memset(v, 0, sizeof(*v));
 	v->cfg = *cfg;
+	v->cfg.versions = versions;
+	v->v2_credit = ABISA_V2_CREDIT_MAX;
 	if (v->cfg.frozen_margin_ms == 0) {
 		v->cfg.frozen_margin_ms = 200;
 	}
@@ -929,12 +1185,13 @@ int abisa_verifier_init(struct abisa_verifier *v, const struct abisa_verifier_cf
 		v->cfg.replay_forget_s = 12u * 3600u;
 	}
 	v->counts.first_ok_us = -1;
+	v->counts.credit = ABISA_V2_CREDIT_MAX;
+	v->counts.credit_min = ABISA_V2_CREDIT_MAX;
 	return 0;
 }
 
 void abisa_verifier_start(struct abisa_verifier *v, const struct abisa_stream *s, int64_t now_us)
 {
-	(void)now_us;
 	v->stream = *s;
 	if (v->stream.num_bis > ABISA_MAX_BIS) {
 		v->stream.num_bis = ABISA_MAX_BIS;
@@ -972,14 +1229,26 @@ void abisa_verifier_start(struct abisa_verifier *v, const struct abisa_stream *s
 	v->rejected_kind = ABISA_ALERT_NONE;
 	v->last_bad_sig_len = 0;
 	v->crypto_err_reported = false;
+	v->stream_version = 0;
+	memset(&v->u, 0, sizeof(v->u));
 	abisa_track_clear(v);
+	abisa_track2_clear(v);
 	v->running = true;
+	/* Told to take version 2 only: the coverage credit runs from the join. */
+	if (v->cfg.versions == ABISA_ACCEPT_V2) {
+		v->stream_version = ABISA_VERSION_2;
+		abisa_track2_activate(v, true, now_us);
+	}
 }
 
 void abisa_verifier_stop(struct abisa_verifier *v, int64_t now_us)
 {
 	if (v->running) {
-		abisa_track_finalize_all(v, now_us);
+		if (v->stream_version == ABISA_VERSION_1) {
+			abisa_track_finalize_all(v, now_us);
+		} else if (v->stream_version == ABISA_VERSION_2) {
+			abisa_track2_finalize_all(v, now_us);
+		}
 		v->running = false;
 	}
 }
@@ -988,6 +1257,8 @@ void abisa_verifier_reset(struct abisa_verifier *v)
 {
 	memset(&v->counts, 0, sizeof(v->counts));
 	v->counts.first_ok_us = -1;
+	v->counts.credit = v->v2_credit;
+	v->counts.credit_min = v->v2_credit;
 	memset(v->replay, 0, sizeof(v->replay));
 	v->have_rejected = false;
 	v->rejected_len = 0;
@@ -1000,6 +1271,11 @@ void abisa_verifier_reset(struct abisa_verifier *v)
 const struct abisa_counts *abisa_verifier_counts(const struct abisa_verifier *v)
 {
 	return &v->counts;
+}
+
+uint8_t abisa_verifier_credit(const struct abisa_verifier *v)
+{
+	return v->v2_credit;
 }
 
 /* ---- names ---- */
@@ -1034,7 +1310,7 @@ const char *abisa_info_str(enum abisa_info i)
 	static const char *const names[ABISA_INFO_COUNT] = {
 		"hash_off", "no_abisa", "unsupported", "locked", "ambiguous", "unlocked",
 		"slip", "slip_anomaly", "gap", "counter_jump", "stale", "counter_back",
-		"lag_mismatch", "crypto_err",
+		"lag_mismatch", "crypto_err", "credit", "version",
 	};
 	return (unsigned int)i < ABISA_INFO_COUNT ? names[i] : "?";
 }

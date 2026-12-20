@@ -23,14 +23,34 @@ def test_broadcaster_boot_kats_and_status(dut: DeviceAdapter, shell: Shell) -> N
     lines = dut.readlines_until(regex=r"# KAT sign=", timeout=15.0)
     joined = "\n".join(lines)
     assert re.search(r"# KAT cmac=ok\b", joined), joined
+    assert re.search(r"# KAT sha256=ok\b", joined), joined
     assert re.search(r"# KAT rfc8032=ok\b", joined), joined
     assert re.search(r"# KAT payload=ok\b", joined), joined
+    assert re.search(r"# KAT payload_v2=ok\b", joined), joined
     assert re.search(r"# KAT sign=ok\b", joined), joined
 
     status_lines = shell.exec_command("abisa status")
     status = "\n".join(status_lines)
     assert "crypto ok (known-answer tests passed)" in status, status
     assert 'name "abisa TX"' in status, status
+    assert "payload version 2 (salted SHA-256, 2 x 100ms windows per BIS" in status, status
+
+
+def test_proto_runtime(dut: DeviceAdapter, shell: Shell) -> None:
+    """abisa proto switches the payload version while streaming, and back."""
+
+    def run(cmd: str) -> str:
+        return "\n".join(shell.exec_command(cmd))
+
+    out = run("abisa proto 1")
+    assert "payload version 1 (AES-CMAC, 4 x 50ms windows per BIS, 200ms payloads)" in out, out
+    out = run("abisa proto")
+    assert "payload version 1" in out, out
+    out = run("abisa proto 3")
+    assert "proto: 1" in out, out
+    out = run("abisa proto 2")
+    want = "payload version 2 (salted SHA-256, 2 x 100ms windows per BIS, 200ms payloads)"
+    assert want in out, out
 
 
 def test_pa_interval_runtime(dut: DeviceAdapter, shell: Shell) -> None:

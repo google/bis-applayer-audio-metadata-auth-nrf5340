@@ -17,6 +17,34 @@
 
 #include "abisa/abisa_crypto.h"
 
+/* Build the version 2 salt: every field little-endian, in transmission order. */
+void abisa_v2_salt(uint8_t salt[ABISA_V2_SALT_LEN], uint32_t broadcast_id, uint32_t timestamp,
+		  uint8_t counter, uint8_t bis_index, uint8_t window_index)
+{
+	abisa_put_le24(&salt[0], broadcast_id & 0xFFFFFFu);
+	abisa_put_le32(&salt[3], timestamp);
+	salt[7] = counter;
+	salt[8] = bis_index;
+	salt[9] = window_index;
+}
+
+/* Hash the salt followed by the window's 10 SDUs; keep the first 8 digest octets. */
+int abisa_v2_window_hash(const struct abisa_crypto *c, const uint8_t salt[ABISA_V2_SALT_LEN],
+			const struct abisa_buf *frames, uint8_t out[ABISA_V2_HASH_LEN])
+{
+	struct abisa_buf parts[1u + ABISA_V2_FRAMES_PER_WINDOW];
+
+	if (c == NULL || c->sha256_8 == NULL) {
+		return -1;
+	}
+	parts[0].p = salt;
+	parts[0].len = ABISA_V2_SALT_LEN;
+	for (unsigned int i = 0; i < ABISA_V2_FRAMES_PER_WINDOW; i++) {
+		parts[1u + i] = frames[i];
+	}
+	return c->sha256_8(c->ctx, parts, 1u + ABISA_V2_FRAMES_PER_WINDOW, out);
+}
+
 /* Compute the signed byte count between ABISA_SIGNED_OFF and the trailing 64-octet signature. */
 static int signed_span(size_t ad_len, size_t *len)
 {

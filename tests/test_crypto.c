@@ -126,6 +126,139 @@ static void test_zero_key_cmac_known(void)
 	abisa_openssl_deinit(&o);
 }
 
+static void test_sha256_fips180(void)
+{
+	/* FIPS 180-4 examples: "abc", the empty message, and the 448-bit message. */
+	static const struct {
+		const char *msg;
+		const char *digest;
+	} ex[] = {
+		{"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+		{"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+		{"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+		 "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+	};
+	struct abisa_openssl o;
+	struct abisa_crypto c;
+
+	CHECK_EQ(abisa_openssl_init(&o, &c, NULL), 0);
+	CHECK(c.sha256_8 != NULL);
+	for (size_t i = 0; i < sizeof(ex) / sizeof(ex[0]); i++) {
+		const uint8_t *m = (const uint8_t *)ex[i].msg;
+		size_t len = strlen(ex[i].msg), a = len / 3;
+		/* Uneven parts exercise the scatter-gather path. */
+		struct abisa_buf parts[3] = {{m, a}, {m + a, a}, {m + 2 * a, len - 2 * a}};
+		uint8_t digest[32], expect[32], first8[ABISA_V2_HASH_LEN];
+
+		harness_hex(ex[i].digest, expect, 32);
+		CHECK_EQ(abisa_openssl_sha256(&o, parts, 3, digest), 0);
+		CHECK_MEM(digest, expect, 32);
+		/* The hash primitive keeps digest[0..7], most significant octet first. */
+		CHECK_EQ(c.sha256_8(c.ctx, parts, 3, first8), 0);
+		CHECK_MEM(first8, expect, ABISA_V2_HASH_LEN);
+	}
+	abisa_openssl_deinit(&o);
+}
+
+/*
+ * The mandatory reference vectors of the version 2 hash (docs/protocol.md):
+ * SHA-256(salt || 10 SDUs of 40 octets), first 8 digest octets.
+ */
+static void test_v2_hash_vectors(void)
+{
+	static const uint8_t salt_vec1[10] = {0x56, 0x34, 0x12, 0x80, 0x7D,
+					      0x2F, 0x69, 0x2A, 0x01, 0x00};
+	static const uint8_t salt_vec2[10] = {0x56, 0x34, 0x12, 0x80, 0x7D,
+					      0x2F, 0x69, 0x2A, 0x01, 0x01};
+	static const uint8_t salt_be[10] = {0x12, 0x34, 0x56, 0x69, 0x2F,
+					    0x7D, 0x80, 0x2A, 0x01, 0x00};
+	static const uint8_t hash_vec1[8] = {0x01, 0x15, 0xE0, 0x3A, 0x70, 0xD8, 0x53, 0x17};
+	static const uint8_t hash_vec2[8] = {0xBB, 0x49, 0x29, 0xF3, 0xEE, 0xD7, 0x85, 0x5F};
+	static const uint8_t hash_be[8] = {0x5B, 0x59, 0xF1, 0xCD, 0xBE, 0xB8, 0x53, 0x27};
+	struct abisa_openssl o;
+	struct abisa_crypto c;
+	uint8_t zeros[400], ramp[400], salt[ABISA_V2_SALT_LEN], out[ABISA_V2_HASH_LEN];
+	uint8_t whole[410], digest[32];
+	struct abisa_buf fz[10], fr[10], one, two[2];
+
+	memset(zeros, 0, sizeof(zeros));
+	for (size_t i = 0; i < sizeof(ramp); i++) {
+		ramp[i] = (uint8_t)i; /* 00 01 .. FF 00 .. 8F */
+	}
+	CHECK_EQ(ramp[399], 0x8F);
+	for (size_t i = 0; i < 10; i++) {
+		fz[i].p = &zeros[40 * i];
+		fz[i].len = 40;
+		fr[i].p = &ramp[40 * i];
+		fr[i].len = 40;
+	}
+	CHECK_EQ(abisa_openssl_init(&o, &c, NULL), 0);
+
+	/* Vec 1 (window 0): the salt in transmission order, every field little-endian. */
+	abisa_v2_salt(salt, 0x123456, 0x692F7D80, 42, 1, 0);
+	CHECK_MEM(salt, salt_vec1, 10);
+	CHECK_EQ(abisa_v2_window_hash(&c, salt, fz, out), 0);
+	CHECK_MEM(out, hash_vec1, 8);
+	/* 410 octets are hashed, and the first 8 digest octets are kept unswapped. */
+	memcpy(whole, salt, 10);
+	memcpy(&whole[10], zeros, 400);
+	one.p = whole;
+	one.len = sizeof(whole);
+	CHECK_EQ(abisa_openssl_sha256(&o, &one, 1, digest), 0);
+	CHECK_MEM(out, digest, 8);
+
+	/* Vec 2 (window 1): the same header, the ramp. */
+	abisa_v2_salt(salt, 0x123456, 0x692F7D80, 42, 1, 1);
+	CHECK_MEM(salt, salt_vec2, 10);
+	CHECK_EQ(abisa_v2_window_hash(&c, salt, fr, out), 0);
+	CHECK_MEM(out, hash_vec2, 8);
+
+	/*
+	 * Byte-order guard: Vec 1's fields encoded big-endian give another
+	 * hash. An implementation that swaps the salt computes that one, so
+	 * neither the salt nor the hash may equal it.
+	 */
+	two[0].p = salt_be;
+	two[0].len = sizeof(salt_be);
+	two[1].p = zeros;
+	two[1].len = sizeof(zeros);
+	CHECK_EQ(c.sha256_8(c.ctx, two, 2, out), 0);
+	CHECK_MEM(out, hash_be, 8);
+	abisa_v2_salt(salt, 0x123456, 0x692F7D80, 42, 1, 0);
+	CHECK(memcmp(salt, salt_be, 10) != 0);
+	CHECK_EQ(abisa_v2_window_hash(&c, salt, fz, out), 0);
+	CHECK(memcmp(out, hash_be, 8) != 0);
+	CHECK(memcmp(hash_vec1, hash_be, 8) != 0);
+
+	/* Each salt field changes the hash: identical audio never repeats a hash. */
+	static const struct {
+		uint32_t bid, ts;
+		uint8_t ctr, bis, win;
+	} other[] = {
+		{0x123457, 0x692F7D80, 42, 1, 0}, {0x123456, 0x692F7D81, 42, 1, 0},
+		{0x123456, 0x692F7D80, 43, 1, 0}, {0x123456, 0x692F7D80, 42, 2, 0},
+		{0x123456, 0x692F7D80, 42, 1, 1},
+	};
+
+	for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+		abisa_v2_salt(salt, other[i].bid, other[i].ts, other[i].ctr, other[i].bis,
+			      other[i].win);
+		CHECK_EQ(abisa_v2_window_hash(&c, salt, fz, out), 0);
+		CHECK(memcmp(out, hash_vec1, 8) != 0);
+	}
+	/* The fields sit at salt offsets 0..2, 3..6, 7, 8 and 9; only 24 bits of the ID count. */
+	abisa_v2_salt(salt, 0xFFA1B2C3, 0xD4E5F607, 0x18, 0x29, 0x3A);
+	CHECK_MEM(salt,
+		  ((const uint8_t[10]){0xC3, 0xB2, 0xA1, 0x07, 0xF6, 0xE5, 0xD4, 0x18, 0x29, 0x3A}),
+		  10);
+
+	/* Without the SHA-256 operation the hash fails rather than return garbage. */
+	c.sha256_8 = NULL;
+	CHECK_EQ(abisa_v2_window_hash(&c, salt_vec1, fz, out), -1);
+	CHECK_EQ(abisa_v2_window_hash(NULL, salt_vec1, fz, out), -1);
+	abisa_openssl_deinit(&o);
+}
+
 struct multi_key_ctx {
 	int rc[3];
 	int calls;
@@ -147,7 +280,7 @@ static int multi_key_verify(void *ctx, const uint8_t pub[ABISA_KEY_LEN], const u
 static void test_verify_ad_multi_key_backend_error(void)
 {
 	uint8_t keys[3][ABISA_KEY_LEN];
-	uint8_t ad[ABISA_AD_SIZE(1, 1)];
+	uint8_t ad[ABISA_V1_AD_SIZE(1, 1)];
 	struct multi_key_ctx m;
 	struct abisa_crypto c = {
 		.ctx = &m,
@@ -181,6 +314,8 @@ int main(void)
 	RUN(test_ed25519_rfc8032);
 	RUN(test_abisa_test_key);
 	RUN(test_zero_key_cmac_known);
+	RUN(test_sha256_fips180);
+	RUN(test_v2_hash_vectors);
 	RUN(test_verify_ad_multi_key_backend_error);
 	return harness_done();
 }

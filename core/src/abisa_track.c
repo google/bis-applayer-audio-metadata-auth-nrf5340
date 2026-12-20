@@ -73,7 +73,7 @@ static int64_t pa_slots(const struct abisa_verifier *v)
 static struct abisa_tracked *find_tracked(struct abisa_verifier *v, int64_t ctr)
 {
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		struct abisa_tracked *t = &v->tracked[i];
+		struct abisa_tracked *t = &v->u.v1.tracked[i];
 
 		if (t->used && t->ctr == ctr) {
 			return t;
@@ -98,6 +98,7 @@ static void finish(struct abisa_verifier *v, struct abisa_tracked *t, int64_t no
 	memset(&ev, 0, sizeof(ev));
 	ev.type = ABISA_EV_PAYLOAD;
 	ev.time_us = now_us;
+	ev.version = t->p.f.version;
 	ev.counter = t->p.f.counter;
 	ev.timestamp = t->p.f.timestamp;
 	ev.lag_field = t->p.f.lag_field;
@@ -141,7 +142,7 @@ static void finish(struct abisa_verifier *v, struct abisa_tracked *t, int64_t no
 	if (tampered > 0 && !t->alerted) {
 		abisa_v_alert(v, ABISA_ALERT_ALTERED, &t->p, (uint8_t)first_w, tampered, now_us);
 	}
-	if (v->newest_tracked == (int)(t - v->tracked)) {
+	if (v->newest_tracked == (int)(t - v->u.v1.tracked)) {
 		v->newest_tracked = -1;
 	}
 	t->used = false;
@@ -176,7 +177,7 @@ static void close_payload(struct abisa_verifier *v, struct abisa_tracked *t, uin
 static void close_older(struct abisa_verifier *v, int64_t ctr, uint8_t r, int64_t now_us)
 {
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		struct abisa_tracked *t = &v->tracked[i];
+		struct abisa_tracked *t = &v->u.v1.tracked[i];
 
 		if (t->used && t->ctr < ctr) {
 			close_payload(v, t, r, now_us);
@@ -187,7 +188,7 @@ static void close_older(struct abisa_verifier *v, int64_t ctr, uint8_t r, int64_
 static void finish_complete(struct abisa_verifier *v, int64_t now_us)
 {
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		struct abisa_tracked *t = &v->tracked[i];
+		struct abisa_tracked *t = &v->u.v1.tracked[i];
 		bool all = t->used && t->state == TS_PLACED;
 
 		for (int h = 0; all && h < nh_of(t); h++) {
@@ -255,15 +256,15 @@ static void transition(const struct abisa_verifier *v, int64_t base, int64_t kpr
 		return;
 	}
 	/* Slots inserted after window kprev: they must hold no frames. */
-	int64_t a = base + (int64_t)ABISA_FRAMES_PER_WINDOW * kprev + sp;
-	int64_t b = base + (int64_t)ABISA_FRAMES_PER_WINDOW * k + sn;
+	int64_t a = base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * kprev + sp;
+	int64_t b = base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * k + sn;
 	int nonframe = 0, gap_nonframe = 0;
 
 	for (int64_t s = a; s < b; s++) {
 		bool nf = abisa_v_slot_kind(v, s) != K_FRAME;
 
 		nonframe += nf;
-		gap_nonframe += nf && s >= a + (int64_t)ABISA_FRAMES_PER_WINDOW;
+		gap_nonframe += nf && s >= a + (int64_t)ABISA_V1_FRAMES_PER_WINDOW;
 	}
 	if (nonframe >= d) {
 		*tr = TR_LATE;
@@ -293,7 +294,7 @@ static void transition(const struct abisa_verifier *v, int64_t base, int64_t kpr
 	 * events, or the receiver lost them. The dropped frames have no hash.
 	 */
 	if (boundary && gap_nonframe > 0 &&
-	    d - gap_nonframe < (int)ABISA_FRAMES_PER_WINDOW * v->track_n) {
+	    d - gap_nonframe < (int)ABISA_V1_FRAMES_PER_WINDOW * v->track_n) {
 		*tr = TR_GAP;
 		*tn = d;
 		*slip = 1;
@@ -378,7 +379,7 @@ static bool same_content(struct abisa_verifier *v, int64_t k, int64_t k2, uint8_
 	for (uint8_t b = 0; b < nbc; b++) {
 		if (memcmp(abisa_payload_hash(&t1->p, b, (unsigned int)(k - c1 * n)),
 			   abisa_payload_hash(&t2->p, b, (unsigned int)(k2 - c2 * n)),
-			   ABISA_HASH_LEN) != 0) {
+			   ABISA_V1_HASH_LEN) != 0) {
 			return false;
 		}
 	}
@@ -423,22 +424,23 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 		xmask[i] = 0;
 		nmask[i] = 0;
 		for (int si = 0; si < NS; si++) {
-			int64_t s = base + (int64_t)ABISA_FRAMES_PER_WINDOW * k + ref_shift + si - R;
+			int64_t s =
+				base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * k + ref_shift + si - R;
 
 			for (uint8_t b = 0; b < nbc; b++) {
-				v->dp_obs[i][si][b] =
+				v->u.v1.dp_obs[i][si][b] =
 					(t == NULL || (first_is_ref && i == 0))
 						? (uint8_t)OBS_NONE
 						: (uint8_t)abisa_v_win_obs(
 							  v, b, s, abisa_payload_hash(&t->p, b, w));
 			}
-			if (window_matches(v->dp_obs[i][si], nbc)) {
+			if (window_matches(v->u.v1.dp_obs[i][si], nbc)) {
 				mmask[i] |= (uint16_t)(1u << si);
-			} else if (mismatches(v->dp_obs[i][si], nbc) > 0) {
+			} else if (mismatches(v->u.v1.dp_obs[i][si], nbc) > 0) {
 				xmask[i] |= (uint16_t)(1u << si);
 			}
 			for (uint8_t b = 0; b < nbc; b++) {
-				uint8_t o = v->dp_obs[i][si][b];
+				uint8_t o = v->u.v1.dp_obs[i][si][b];
 
 				if (o == OBS_NOFRAMES || o == OBS_PENDING || o == OBS_NONE) {
 					nmask[i] |= (uint16_t)(1u << si);
@@ -476,7 +478,8 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 
 		for (uint8_t b = 0; same && b < nbc; b++) {
 			same = memcmp(abisa_payload_hash(&tw[i]->p, b, ww[i]),
-				      abisa_payload_hash(&tw[i + 1]->p, b, ww[i + 1]), ABISA_HASH_LEN) == 0;
+				      abisa_payload_hash(&tw[i + 1]->p, b, ww[i + 1]),
+				      ABISA_V1_HASH_LEN) == 0;
 		}
 		uni[i] = same;
 	}
@@ -498,14 +501,14 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 		if (d != 0 && first_is_ref && !free_start) {
 			/* The received content there must equal what was judged. */
 			bool bad = false;
-			int64_t s0 = base + (int64_t)ABISA_FRAMES_PER_WINDOW * k0 + ref_shift;
+			int64_t s0 = base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * k0 + ref_shift;
 
 			for (uint8_t b = 0; b < nbc && !bad; b++) {
-				uint8_t h_old[ABISA_HASH_LEN], h_new[ABISA_HASH_LEN];
+				uint8_t h_old[ABISA_V1_HASH_LEN], h_new[ABISA_V1_HASH_LEN];
 
 				bad = abisa_v_win_hash(v, b, s0, h_old) &&
 				      abisa_v_win_hash(v, b, s0 + d, h_new) &&
-				      memcmp(h_old, h_new, ABISA_HASH_LEN) != 0;
+				      memcmp(h_old, h_new, ABISA_V1_HASH_LEN) != 0;
 			}
 			if (bad) {
 				continue;
@@ -541,7 +544,7 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 				continue;
 			}
 			const int si = x / 8, f = (x / 4) % 2, e = x % 4;
-			const uint8_t *ob = v->dp_obs[i - 1][si];
+			const uint8_t *ob = v->u.v1.dp_obs[i - 1][si];
 			const int mm = mismatches(ob, nbc);
 			/*
 			 * Window i-1 under earlier slips: a distinctive match (at this
@@ -593,9 +596,9 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 
 				if (cc < ncost[y]) {
 					ncost[y] = cc;
-					v->dp_prev[i][y] = (uint8_t)x;
-					v->dp_tr[i][y] = q->tr;
-					v->dp_tn[i][y] = q->tn;
+					v->u.v1.dp_prev[i][y] = (uint8_t)x;
+					v->u.v1.dp_tr[i][y] = q->tr;
+					v->u.v1.dp_tn[i][y] = q->tn;
 				}
 			}
 		}
@@ -623,7 +626,7 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 		}
 		int e = x % 4;
 		int f = (x / 4) % 2;
-		const int mm_last = mismatches(v->dp_obs[nw - 1][x / 8], nbc);
+		const int mm_last = mismatches(v->u.v1.dp_obs[nw - 1][x / 8], nbc);
 
 		if (mmask[nw - 1] == (uint16_t)(1u << (x / 8))) {
 			e = 0; /* a distinctive last window confirms pending slips too */
@@ -667,9 +670,9 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 		}
 		out->shift[i] = (int16_t)sh;
 		if (i > 0) {
-			out->trans[i] = v->dp_tr[i][x];
-			out->trans_n[i] = v->dp_tn[i][x];
-			x = v->dp_prev[i][x];
+			out->trans[i] = v->u.v1.dp_tr[i][x];
+			out->trans_n[i] = v->u.v1.dp_tn[i][x];
+			x = v->u.v1.dp_prev[i][x];
 		}
 	}
 	for (int i = 0; i < nw; i++) {
@@ -692,7 +695,7 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 		for (uint8_t b = 0; b < nbc; b++) {
 			uint8_t r;
 
-			switch (v->dp_obs[i][sidx][b]) {
+			switch (v->u.v1.dp_obs[i][sidx][b]) {
 			case OBS_MATCH:
 				r = ABISA_H_OK;
 				matched = true;
@@ -714,13 +717,15 @@ static void dp_run(struct abisa_verifier *v, int64_t k0, int nw, int64_t base, i
 				 * drops its partial payload, so no published window covers
 				 * one).
 				 */
-				if (!late_adj && i > 0 && i + 1 < nw && out->shift[i - 1] == out->shift[i] &&
+				if (!late_adj && i > 0 && i + 1 < nw &&
+				    out->shift[i - 1] == out->shift[i] &&
 				    out->shift[i + 1] == out->shift[i] &&
 				    mmask[i - 1] == (uint16_t)(1u << sidx) &&
 				    mmask[i + 1] == (uint16_t)(1u << sidx) &&
-				    abisa_v_win_empty(v, b,
-						     base + (int64_t)ABISA_FRAMES_PER_WINDOW * (k0 + i) +
-							     out->shift[i]) > v->cfg.max_slip) {
+				    abisa_v_win_empty(
+					    v, b,
+					    base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * (k0 + i) +
+						    out->shift[i]) > v->cfg.max_slip) {
 					r = ABISA_H_TAMPER;
 				}
 				break;
@@ -865,7 +870,7 @@ static bool cand_may_match(struct abisa_verifier *v, const struct abisa_tracked 
 			continue;
 		}
 		for (int si = 0; si < NS; si++) {
-			int64_t s = base + (int64_t)ABISA_FRAMES_PER_WINDOW * k + si - R;
+			int64_t s = base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * k + si - R;
 
 			for (uint8_t b = 0; b < nbc; b++) {
 				if (abisa_v_win_obs(v, b, s, abisa_payload_hash(&tw->p, b, w)) ==
@@ -883,8 +888,8 @@ static int search_range(struct abisa_verifier *v, const struct abisa_tracked *t,
 			struct cand *out, int max, bool *full_frames)
 {
 	const int64_t n = v->track_n;
-	const int64_t fpw = ABISA_FRAMES_PER_WINDOW;
-	struct abisa_dp_out *dp = &v->dp_scratch;
+	const int64_t fpw = ABISA_V1_FRAMES_PER_WINDOW;
+	struct abisa_dp_out *dp = &v->u.v1.dp_scratch;
 	int nc = 0;
 	int64_t lo, hi;
 
@@ -996,7 +1001,8 @@ static int search(struct abisa_verifier *v, const struct abisa_tracked *t, struc
 			bool inside = false;
 
 			for (int i = 0; i < nc; i++) {
-				int64_t newest = out[i].s0 + (int64_t)ABISA_FRAMES_PER_WINDOW * v->track_n - 1;
+				int64_t newest = out[i].s0 - 1 +
+						 (int64_t)ABISA_V1_FRAMES_PER_WINDOW * v->track_n;
 
 				out[i].in_soft = have_soft ? (newest >= slo - 2 && newest <= shi + 2)
 							   : (newest <= t->t_slot + 3);
@@ -1018,7 +1024,8 @@ static int search(struct abisa_verifier *v, const struct abisa_tracked *t, struc
 		int64_t lo, hi, got = 0, all = 0;
 
 		acq_range(v, t, false, &lo, &hi);
-		for (int64_t s = lo - (int64_t)ABISA_FRAMES_PER_WINDOW * v->track_n + 1; s <= hi; s++) {
+		for (int64_t s = lo - (int64_t)ABISA_V1_FRAMES_PER_WINDOW * v->track_n + 1; s <= hi;
+		     s++) {
 			all++;
 			got += abisa_v_slot_all_valid(v, s);
 		}
@@ -1030,7 +1037,7 @@ static int search(struct abisa_verifier *v, const struct abisa_tracked *t, struc
 	if (nc > 0) {
 		/* The newest frame under the best candidate vs. where the lag put it. */
 		int64_t lag = t->p.f.lag_field & ABISA_LAG_MASK;
-		int64_t newest = out[0].s0 + (int64_t)ABISA_FRAMES_PER_WINDOW * v->track_n - 1;
+		int64_t newest = out[0].s0 + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * v->track_n - 1;
 		int64_t bias = newest - (t->t_slot - lag);
 
 		if (bias > INT16_MAX / 2) {
@@ -1127,7 +1134,7 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 
 	/* A placement the lag field doesn't support decides nothing until confirmed. */
 	for (unsigned int h = 0; h < v->n_hyp; h++) {
-		tentative = tentative || v->hyp[h].tentative;
+		tentative = tentative || v->u.v1.hyp[h].tentative;
 	}
 
 	/*
@@ -1138,8 +1145,8 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 	 * explanation, unless every alignment needs tampering whatever comes.
 	 */
 	for (unsigned int h = 0; h < v->n_hyp; h++) {
-		int lm = v->dp[h].last_match;
-		int ld = v->dp[h].last_dist;
+		int lm = v->u.v1.dp[h].last_match;
+		int ld = v->u.v1.dp[h].last_dist;
 		int64_t fk = (ld >= skip) ? k0[h] + ld : k0[h] + skip - 1;
 		int64_t fo = (lm >= skip) ? k0[h] + lm : k0[h] + skip - 1;
 
@@ -1155,7 +1162,7 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 		if (fo < final_ok) {
 			final_ok = fo;
 		}
-		certain = certain && v->dp[h].tamper_committed > 0;
+		certain = certain && v->u.v1.dp[h].tamper_committed > 0;
 	}
 	for (int64_t k = k_lo; k <= k_hi; k++) {
 		int64_t ctr = abisa_floor_div(k, n);
@@ -1185,7 +1192,9 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 				if (i < skip || i >= nwh[h]) {
 					continue;
 				}
-				r = have ? merge(r, v->dp[h].res[i][b]) : v->dp[h].res[i][b];
+				uint8_t cur = v->u.v1.dp[h].res[i][b];
+
+				r = have ? merge(r, cur) : cur;
 				have = true;
 			}
 			if (!have) {
@@ -1212,7 +1221,7 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 
 	/* Transitions that became final: slips, extra and missing frames. */
 	if (v->n_hyp == 1 && !tentative) {
-		const struct abisa_dp_out *d = &v->dp[0];
+		const struct abisa_dp_out *d = &v->u.v1.dp[0];
 
 		for (int i = 1; i < nwh[0]; i++) {
 			int64_t k = k0[0] + i;
@@ -1228,7 +1237,8 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 			struct abisa_tracked *t = find_tracked(v, ctr);
 			const struct abisa_payload *p = t != NULL ? &t->p : NULL;
 			uint8_t w = (uint8_t)(k - ctr * n);
-			int64_t slot = v->hyp[0].base + (int64_t)ABISA_FRAMES_PER_WINDOW * k + d->shift[i];
+			int64_t slot = v->u.v1.hyp[0].base +
+				       (int64_t)ABISA_V1_FRAMES_PER_WINDOW * k + d->shift[i];
 
 			if (t != NULL && w < 64u) {
 				if ((t->trans_done & (1ULL << w)) != 0u) {
@@ -1268,8 +1278,8 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 	 * verdict is still open, so that it can be judged again.
 	 */
 	for (unsigned int h = 0; h < v->n_hyp; h++) {
-		int lm = v->dp[h].last_match;
-		int ld = v->dp[h].last_dist;
+		int lm = v->u.v1.dp[h].last_match;
+		int ld = v->u.v1.dp[h].last_dist;
 
 		for (int i = skip; i <= lm; i++) {
 			if (window_open(v, k0[h] + i)) {
@@ -1278,17 +1288,18 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 			}
 		}
 		if (lm >= skip) {
-			v->hyp[h].k_final = k0[h] + lm;
-			v->hyp[h].shift = v->dp[h].shift[lm];
+			v->u.v1.hyp[h].k_final = k0[h] + lm;
+			v->u.v1.hyp[h].shift = v->u.v1.dp[h].shift[lm];
 		}
 		if (ld >= skip) {
-			v->hyp[h].k_dist = k0[h] + ld;
-			v->hyp[h].shift_dist = v->dp[h].shift[ld];
-			v->hyp[h].anchored = v->hyp[h].anchored || (v->n_hyp == 1 && !tentative);
+			v->u.v1.hyp[h].k_dist = k0[h] + ld;
+			v->u.v1.hyp[h].shift_dist = v->u.v1.dp[h].shift[ld];
+			v->u.v1.hyp[h].anchored =
+				v->u.v1.hyp[h].anchored || (v->n_hyp == 1 && !tentative);
 		}
 	}
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		struct abisa_tracked *t = &v->tracked[i];
+		struct abisa_tracked *t = &v->u.v1.tracked[i];
 		int64_t kw0 = t->ctr * n;
 		int64_t i0 = kw0 - k0[0];
 		int64_t i1 = kw0 + n - 1 - k0[0];
@@ -1297,12 +1308,12 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 			continue;
 		}
 		t->placed = true;
-		t->start_slot = v->hyp[0].base + (int64_t)ABISA_FRAMES_PER_WINDOW * kw0 +
-				v->dp[0].shift[i0];
-		t->shift = v->dp[0].shift[i1];
+		t->start_slot = v->u.v1.hyp[0].base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * kw0 +
+				v->u.v1.dp[0].shift[i0];
+		t->shift = v->u.v1.dp[0].shift[i1];
 		for (int w = 0; w < n && w < (int)ABISA_MAX_HASHES; w++) {
 			t->win_shift[w] =
-				(int8_t)(v->dp[0].shift[i0 + w] - v->dp[0].shift[i0]);
+				(int8_t)(v->u.v1.dp[0].shift[i0 + w] - v->u.v1.dp[0].shift[i0]);
 		}
 		if (v->newest_tracked == (int)i) {
 			/*
@@ -1310,14 +1321,15 @@ static void apply_results(struct abisa_verifier *v, const int64_t *k0, const int
 			 * a distinctive match placed it; in repetitive audio the frozen
 			 * check takes the latest end the lag field allows instead.
 			 */
-			const struct abisa_hyp *h0 = &v->hyp[0];
+			const struct abisa_hyp *h0 = &v->u.v1.hyp[0];
 
 			v->newest_end = ABISA_NONE;
 			if (v->n_hyp == 1 && h0->anchored && h0->k_dist != ABISA_NONE &&
 			    h0->k_dist >= kw0) {
-				v->newest_end = h0->base +
-						(int64_t)ABISA_FRAMES_PER_WINDOW * (kw0 + n - 1) +
-						v->dp[0].shift[i1] + 4;
+				v->newest_end =
+					h0->base +
+					(int64_t)ABISA_V1_FRAMES_PER_WINDOW * (kw0 + n - 1) +
+					v->u.v1.dp[0].shift[i1] + 4;
 				if (!tentative && t->t_slot != ABISA_NONE) {
 					soft_learn(v, t->t_slot - v->newest_end);
 				}
@@ -1353,10 +1365,10 @@ static void commit(struct abisa_verifier *v, struct abisa_tracked *t, const stru
 		bool was_unanchored = true;
 
 		for (unsigned int h = 0; h < v->n_hyp; h++) {
-			was_unanchored = was_unanchored && !v->hyp[h].anchored;
+			was_unanchored = was_unanchored && !v->u.v1.hyp[h].anchored;
 		}
 		for (unsigned int i = 0; was_unanchored && i < ABISA_MAX_TRACKED; i++) {
-			const struct abisa_tracked *o = &v->tracked[i];
+			const struct abisa_tracked *o = &v->u.v1.tracked[i];
 
 			if (o->used && o->state == TS_PLACED && o->ctr < from &&
 			    (t->ctr - o->ctr + 1) * n + 1 <= (int64_t)ABISA_DP_MAX_WIN) {
@@ -1377,14 +1389,15 @@ static void commit(struct abisa_verifier *v, struct abisa_tracked *t, const stru
 		for (int64_t w = 1; uniform && w < n; w++) {
 			for (uint8_t b = 0; uniform && b < nbc; b++) {
 				uniform = memcmp(abisa_payload_hash(&t->p, b, 0),
-						 abisa_payload_hash(&t->p, b, (unsigned int)w), ABISA_HASH_LEN) == 0;
+						 abisa_payload_hash(&t->p, b, (unsigned int)w),
+						 ABISA_V1_HASH_LEN) == 0;
 			}
 		}
 		if (uniform && t->t_slot != ABISA_NONE) {
 			int64_t want = t->t_slot - (abisa_lag_present(t->p.f.lag_field)
 							    ? (t->p.f.lag_field & ABISA_LAG_MASK)
 							    : 0) -
-				       (int64_t)ABISA_FRAMES_PER_WINDOW * n - 2;
+				       (int64_t)ABISA_V1_FRAMES_PER_WINDOW * n - 2;
 			int best = 0;
 
 			for (int h = 1; h < nc; h++) {
@@ -1410,7 +1423,7 @@ static void commit(struct abisa_verifier *v, struct abisa_tracked *t, const stru
 
 	if (from < t->ctr) {
 		for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-			struct abisa_tracked *o = &v->tracked[i];
+			struct abisa_tracked *o = &v->u.v1.tracked[i];
 
 			if (!o->used || o->state != TS_PLACED || o->ctr < from || o->ctr >= t->ctr) {
 				continue;
@@ -1432,14 +1445,15 @@ static void commit(struct abisa_verifier *v, struct abisa_tracked *t, const stru
 	v->n_hyp = (uint8_t)nc;
 	v->tent_count = 0;
 	for (int h = 0; h < nc; h++) {
-		v->hyp[h].base = c[h].base;
-		v->hyp[h].k_final = c[h].k_lm;
-		v->hyp[h].shift = c[h].shift_lm;
-		v->hyp[h].k_dist = c[h].k_dist;
-		v->hyp[h].shift_dist = c[h].k_dist != ABISA_NONE ? c[h].shift_dist : c[h].shift_lm;
+		v->u.v1.hyp[h].base = c[h].base;
+		v->u.v1.hyp[h].k_final = c[h].k_lm;
+		v->u.v1.hyp[h].shift = c[h].shift_lm;
+		v->u.v1.hyp[h].k_dist = c[h].k_dist;
+		v->u.v1.hyp[h].shift_dist =
+			c[h].k_dist != ABISA_NONE ? c[h].shift_dist : c[h].shift_lm;
 		/* Confirmed only when nothing else fits: one candidate, matched distinctively. */
-		v->hyp[h].anchored = anchorable && tent == TENT_NONE;
-		v->hyp[h].tentative = tent;
+		v->u.v1.hyp[h].anchored = anchorable && tent == TENT_NONE;
+		v->u.v1.hyp[h].tentative = tent;
 		if (rejudge) {
 			/*
 			 * From the window before the oldest such payload, as a
@@ -1449,22 +1463,22 @@ static void commit(struct abisa_verifier *v, struct abisa_tracked *t, const stru
 			k0[h] = from * n - 1;
 			nwh[h] = (int)((t->ctr - from + 1) * n + 1);
 			dp_run(v, k0[h], nwh[h], c[h].base, 0, true, -v->cfg.max_slip, v->cfg.max_slip,
-			       true, &v->dp[h]);
+			       true, &v->u.v1.dp[h]);
 		} else {
 			k0[h] = t->ctr * n;
 			nwh[h] = (int)n;
-			dp_run(v, k0[h], (int)n, c[h].base, 0, false, 0, 0, false, &v->dp[h]);
+			dp_run(v, k0[h], (int)n, c[h].base, 0, false, 0, 0, false, &v->u.v1.dp[h]);
 		}
 		if (tent != TENT_NONE) {
 			/* The next run judges t again, from its first window. */
-			v->hyp[h].k_final = t->ctr * n - 1;
+			v->u.v1.hyp[h].k_final = t->ctr * n - 1;
 		}
 	}
 	v->seg_break = false;
 	v->unplaced_streak = 0;
 	v->no_match_streak = 0;
 	t->state = TS_PLACED;
-	if (nc > 1 || !v->hyp[0].anchored) {
+	if (nc > 1 || !v->u.v1.hyp[0].anchored) {
 		v->locked = false;
 		abisa_v_info(v, ABISA_INFO_AMBIGUOUS, nc, now_us);
 		apply_results(v, k0, nwh, rejudge, now_us);
@@ -1518,7 +1532,7 @@ static struct jump classify_jump(const struct abisa_verifier *v, const struct ab
 				 const struct abisa_hyp *h, const struct cand *c)
 {
 	const int64_t n = v->track_n;
-	const int64_t fpw = ABISA_FRAMES_PER_WINDOW;
+	const int64_t fpw = ABISA_V1_FRAMES_PER_WINDOW;
 	const int max_slip = v->cfg.max_slip;
 	const int64_t s0 = c->s0;
 	const bool uncertain = h->anchored && h->k_dist != ABISA_NONE && h->k_dist < h->k_final;
@@ -1670,8 +1684,8 @@ static void report_jump(struct abisa_verifier *v, const struct abisa_tracked *t,
  */
 static void remember_ref(struct abisa_verifier *v)
 {
-	if (v->n_hyp == 1 && v->hyp[0].anchored && !v->hyp[0].tentative) {
-		v->pend_ref = v->hyp[0];
+	if (v->n_hyp == 1 && v->u.v1.hyp[0].anchored && !v->u.v1.hyp[0].tentative) {
+		v->pend_ref = v->u.v1.hyp[0];
 		v->pend_valid = true;
 	}
 }
@@ -1682,7 +1696,7 @@ static void remember_ref(struct abisa_verifier *v)
  */
 static void measure_pending(struct abisa_verifier *v, const struct abisa_tracked *t, int64_t now_us)
 {
-	const struct abisa_hyp *nh = &v->hyp[0];
+	const struct abisa_hyp *nh = &v->u.v1.hyp[0];
 	const int64_t n = v->track_n;
 
 	if (!v->pend_valid || v->n_hyp != 1 || !nh->anchored || nh->k_dist == ABISA_NONE ||
@@ -1696,7 +1710,7 @@ static void measure_pending(struct abisa_verifier *v, const struct abisa_tracked
 	}
 	struct cand c = {
 		.base = nh->base,
-		.s0 = nh->base + (int64_t)ABISA_FRAMES_PER_WINDOW * t->ctr * n + nh->shift_dist,
+		.s0 = nh->base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * t->ctr * n + nh->shift_dist,
 		.k_lm = nh->k_dist,
 		.shift_lm = nh->shift_dist,
 		.k_dist = nh->k_dist,
@@ -1744,15 +1758,15 @@ static bool periodic_jump(const struct abisa_verifier *v, const struct abisa_hyp
 		return false;
 	}
 	for (int64_t k = h->k_dist - 1; k <= h->k_dist; k++) {
-		int64_t s = h->base + (int64_t)ABISA_FRAMES_PER_WINDOW * k + h->shift_dist;
-		uint8_t x[ABISA_MAX_BIS][ABISA_HASH_LEN];
+		int64_t s = h->base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * k + h->shift_dist;
+		uint8_t x[ABISA_MAX_BIS][ABISA_V1_HASH_LEN];
 
 		for (uint8_t b = 0; b < nbc; b++) {
-			uint8_t y[ABISA_HASH_LEN];
+			uint8_t y[ABISA_V1_HASH_LEN];
 
 			if (!abisa_v_win_hash(v, b, s, x[b]) ||
 			    !abisa_v_win_hash(v, b, s + delta, y) ||
-			    memcmp(x[b], y, ABISA_HASH_LEN) != 0) {
+			    memcmp(x[b], y, ABISA_V1_HASH_LEN) != 0) {
 				return false;
 			}
 		}
@@ -1763,10 +1777,10 @@ static bool periodic_jump(const struct abisa_verifier *v, const struct abisa_hyp
 				continue;
 			}
 			for (uint8_t b = 0; b < nbc && !diff; b++) {
-				uint8_t z[ABISA_HASH_LEN];
+				uint8_t z[ABISA_V1_HASH_LEN];
 
 				diff = !abisa_v_win_hash(v, b, s + off, z) ||
-				       memcmp(x[b], z, ABISA_HASH_LEN) != 0;
+				       memcmp(x[b], z, ABISA_V1_HASH_LEN) != 0;
 			}
 			if (!diff) {
 				return false;
@@ -1825,7 +1839,7 @@ static bool try_reanchor(struct abisa_verifier *v, struct abisa_tracked *t, bool
 	bool anchored = false;
 
 	for (unsigned int h = 0; h < v->n_hyp; h++) {
-		anchored = anchored || v->hyp[h].anchored;
+		anchored = anchored || v->u.v1.hyp[h].anchored;
 	}
 	/*
 	 * No alignment was ever confirmed (tentative placements never are):
@@ -1852,10 +1866,10 @@ static bool try_reanchor(struct abisa_verifier *v, struct abisa_tracked *t, bool
 	 * one where the soft lag puts it, then the smallest jump.
 	 */
 	int best = 0;
-	struct jump jb = classify_jump(v, t, &v->hyp[0], &c[0]);
+	struct jump jb = classify_jump(v, t, &v->u.v1.hyp[0], &c[0]);
 
 	for (int i = 1; i < nc; i++) {
-		struct jump ji = classify_jump(v, t, &v->hyp[0], &c[i]);
+		struct jump ji = classify_jump(v, t, &v->u.v1.hyp[0], &c[i]);
 		bool bi = ji.kind == JUMP_SLIP || ji.kind == JUMP_GAP;
 		bool bb = jb.kind == JUMP_SLIP || jb.kind == JUMP_GAP;
 		bool di = c[i].k_dist != ABISA_NONE;
@@ -1879,13 +1893,13 @@ static bool try_reanchor(struct abisa_verifier *v, struct abisa_tracked *t, bool
 	if (jb.kind != JUMP_SLIP && jb.kind != JUMP_GAP) {
 		struct jump jg;
 
-		if (periodic_jump(v, &v->hyp[0], jb.delta)) {
+		if (periodic_jump(v, &v->u.v1.hyp[0], jb.delta)) {
 			nc = prefer_soft(c, nc);
 			commit(v, t, c, nc, wide, now_us);
 			return true;
 		}
 		if (!abisa_lag_present(t->p.f.lag_field) && c[best].k_dist != ABISA_NONE &&
-		    periodic_gap_jump(v, t, &v->hyp[0], &c[best], &jg)) {
+		    periodic_gap_jump(v, t, &v->u.v1.hyp[0], &c[best], &jg)) {
 			jb = jg;
 		}
 	}
@@ -1970,7 +1984,7 @@ static int no_match_evidence(const struct abisa_verifier *v, const struct abisa_
 			     uint64_t *mask)
 {
 	const int64_t n = v->track_n;
-	const int64_t fpw = ABISA_FRAMES_PER_WINDOW;
+	const int64_t fpw = ABISA_V1_FRAMES_PER_WINDOW;
 	const uint8_t nbc = abisa_nb_check(v, v->track_b);
 	int least = INT_MAX;
 
@@ -1984,7 +1998,8 @@ static int no_match_evidence(const struct abisa_verifier *v, const struct abisa_
 	 * accounts for the jump: that isn't altered content.
 	 */
 	{
-		int64_t lo, hi, pred = v->hyp[0].base + fpw * t->ctr * n + v->hyp[0].shift;
+		int64_t lo, hi;
+		int64_t pred = v->u.v1.hyp[0].base + fpw * t->ctr * n + v->u.v1.hyp[0].shift;
 
 		acq_range(v, t, true, &lo, &hi);
 		lo -= fpw * n;
@@ -1999,12 +2014,12 @@ static int no_match_evidence(const struct abisa_verifier *v, const struct abisa_
 		}
 	}
 	for (unsigned int hi = 0; hi < v->n_hyp; hi++) {
-		const struct abisa_hyp *h = &v->hyp[hi];
+		const struct abisa_hyp *h = &v->u.v1.hyp[hi];
 		int count = 0;
 
 		for (int64_t w = 0; w < n; w++) {
 			int64_t k = t->ctr * n + w;
-			int64_t s = h->base + (int64_t)ABISA_FRAMES_PER_WINDOW * k + h->shift;
+			int64_t s = h->base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * k + h->shift;
 			bool all = true;
 
 			for (int si = -R; all && si <= R; si++) {
@@ -2075,12 +2090,12 @@ static void summarize_hyps(const struct abisa_verifier *v, const struct abisa_tr
 			continue;
 		}
 		valid++;
-		if (v->dp[h].tamper < min_t) {
-			min_t = v->dp[h].tamper;
+		if (v->u.v1.dp[h].tamper < min_t) {
+			min_t = v->u.v1.dp[h].tamper;
 		}
 		for (int i = (int)(t->ctr * n - k0[h]); i < nwh[h]; i++) {
 			for (uint8_t b = 0; i >= 0 && b < abisa_nb_check(v, v->track_b); b++) {
-				any_match |= v->dp[h].res[i][b] == ABISA_H_OK;
+				any_match |= v->u.v1.dp[h].res[i][b] == ABISA_H_OK;
 			}
 		}
 	}
@@ -2102,7 +2117,7 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 	bool anchored = false;
 
 	for (unsigned int h = 0; h < v->n_hyp; h++) {
-		struct abisa_hyp *hy = &v->hyp[h];
+		struct abisa_hyp *hy = &v->u.v1.hyp[h];
 		int lo = 0, hi = 0;
 
 		/* Keep int16_t shift small so dp_run() shift arithmetic can never wrap. */
@@ -2135,9 +2150,11 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 			 * Repetitive audio since the last distinctive match: slips may
 			 * have gone unseen, late ones only where slots held no frame.
 			 */
-			int64_t a = hy->base + (int64_t)ABISA_FRAMES_PER_WINDOW * (hy->k_dist + 1) +
+			int64_t a = hy->base +
+				    (int64_t)ABISA_V1_FRAMES_PER_WINDOW * (hy->k_dist + 1) +
 				    hy->shift_dist;
-			int64_t b = hy->base + (int64_t)ABISA_FRAMES_PER_WINDOW * hy->k_final + hy->shift;
+			int64_t b = hy->base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * hy->k_final +
+				    hy->shift;
 			int credit = 0;
 
 			/* Around the shift at the last distinctive match: in between,
@@ -2156,13 +2173,13 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 				hi = 0;
 			}
 		}
-		dp_run(v, k0[h], nwh[h], hy->base, hy->shift, true, lo, hi, false, &v->dp[h]);
+		dp_run(v, k0[h], nwh[h], hy->base, hy->shift, true, lo, hi, false, &v->u.v1.dp[h]);
 	}
 	summarize_hyps(v, t, k0, nwh, &valid, &min_t, &any_match);
 	bool all_committed = valid > 0;
 
 	for (unsigned int h = 0; h < v->n_hyp; h++) {
-		all_committed = all_committed && (nwh[h] < 0 || v->dp[h].tamper_committed > 0);
+		all_committed = all_committed && (nwh[h] < 0 || v->u.v1.dp[h].tamper_committed > 0);
 	}
 	if (valid > 0 && any_match && min_t > 0 && !anchored &&
 	    try_reanchor(v, t, all_committed, now_us)) {
@@ -2179,7 +2196,7 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 	bool any_tent = false;
 
 	for (unsigned int h = 0; h < v->n_hyp; h++) {
-		any_tent = any_tent || (v->hyp[h].tentative != TENT_NONE && nwh[h] > 0);
+		any_tent = any_tent || (v->u.v1.hyp[h].tentative != TENT_NONE && nwh[h] > 0);
 	}
 	if (any_tent && t->t_slot != ABISA_NONE) {
 		const bool has_lag = abisa_lag_present(t->p.f.lag_field);
@@ -2197,15 +2214,16 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 				if (nwh[h] < 0) {
 					continue;
 				}
-				newest = v->hyp[h].base +
-					 (int64_t)ABISA_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
-					 v->dp[h].shift[nwh[h] - 1] + 4;
+				newest =
+					v->u.v1.hyp[h].base +
+					(int64_t)ABISA_V1_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
+					v->u.v1.dp[h].shift[nwh[h] - 1] + 4;
 				if (newest < lo - 2 || newest > hi + 2) {
 					continue;
 				}
 				if (kept != h) {
-					v->hyp[kept] = v->hyp[h];
-					v->dp[kept] = v->dp[h];
+					v->u.v1.hyp[kept] = v->u.v1.hyp[h];
+					v->u.v1.dp[kept] = v->u.v1.dp[h];
 					k0[kept] = k0[h];
 					nwh[kept] = nwh[h];
 				}
@@ -2244,15 +2262,16 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 				if (nwh[h] < 0) {
 					continue;
 				}
-				newest = v->hyp[h].base +
-					 (int64_t)ABISA_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
-					 v->dp[h].shift[nwh[h] - 1] + 4;
+				newest =
+					v->u.v1.hyp[h].base +
+					(int64_t)ABISA_V1_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
+					v->u.v1.dp[h].shift[nwh[h] - 1] + 4;
 				if (newest > t->t_slot + 3) {
 					continue;
 				}
 				if (kept != h) {
-					v->hyp[kept] = v->hyp[h];
-					v->dp[kept] = v->dp[h];
+					v->u.v1.hyp[kept] = v->u.v1.hyp[h];
+					v->u.v1.dp[kept] = v->u.v1.dp[h];
 					k0[kept] = k0[h];
 					nwh[kept] = nwh[h];
 				}
@@ -2295,9 +2314,10 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 				if (nwh[h] < 0) {
 					continue;
 				}
-				full_match = full_match && v->dp[h].tamper == 0 && v->dp[h].matches > 0;
-				contra = contra || v->dp[h].tamper_committed > 0;
-				dist = dist || (i_first >= 0 && v->dp[h].last_dist >= i_first);
+				full_match = full_match && v->u.v1.dp[h].tamper == 0 &&
+					     v->u.v1.dp[h].matches > 0;
+				contra = contra || v->u.v1.dp[h].tamper_committed > 0;
+				dist = dist || (i_first >= 0 && v->u.v1.dp[h].last_dist >= i_first);
 			}
 			if (contra) {
 				v->tent_count = 0;
@@ -2307,16 +2327,17 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 			confirmed = v->tent_count >= 3;
 			if (confirmed && !has_lag && v->n_hyp == 1 && nwh[0] > 0) {
 				/* The delay changed: start again from the one confirmed. */
-				int64_t newest = v->hyp[0].base +
-						 (int64_t)ABISA_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
-						 v->dp[0].shift[nwh[0] - 1] + 4;
+				int64_t newest =
+					v->u.v1.hyp[0].base +
+					(int64_t)ABISA_V1_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
+					v->u.v1.dp[0].shift[nwh[0] - 1] + 4;
 
 				soft_seed(v, t->t_slot - newest);
 			}
 		}
 		if (confirmed) {
 			for (unsigned int h = 0; h < v->n_hyp; h++) {
-				v->hyp[h].tentative = TENT_NONE;
+				v->u.v1.hyp[h].tentative = TENT_NONE;
 			}
 			v->tent_count = 0;
 		}
@@ -2337,20 +2358,22 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 		 * confirmed it (silence or losses follow) doesn't show that the
 		 * prediction is off: only tamper the path commits to does.
 		 */
-		const bool committed = v->dp[h].tamper_committed > 0;
+		const bool committed = v->u.v1.dp[h].tamper_committed > 0;
 
-		dist_match = dist_match || v->dp[h].last_dist >= (int)(t->ctr * n - k0[h]);
+		dist_match = dist_match || v->u.v1.dp[h].last_dist >= (int)(t->ctr * n - k0[h]);
 		contradiction = contradiction || committed;
 		committed_any = committed_any || committed;
 		for (int i = (int)(t->ctr * n - k0[h]); i >= 0 && i < nwh[h]; i++) {
 			for (uint8_t b = 0; b < abisa_nb_check(v, v->track_b); b++) {
 				/* A published payload never covers empty events (an audio gap
 				 * drops its partial payload): GAP is a contradiction too. */
+				uint8_t rb = v->u.v1.dp[h].res[i][b];
+
 				contradiction = contradiction ||
-						(committed && v->dp[h].res[i][b] == ABISA_H_TAMPER) ||
-						v->dp[h].res[i][b] == ABISA_H_PENDING ||
-						v->dp[h].res[i][b] == ABISA_H_SLIP ||
-						v->dp[h].res[i][b] == ABISA_H_GAP;
+						(committed && rb == ABISA_H_TAMPER) ||
+						rb == ABISA_H_PENDING ||
+						rb == ABISA_H_SLIP ||
+						rb == ABISA_H_GAP;
 			}
 		}
 	}
@@ -2362,9 +2385,10 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 	 * elsewhere first.
 	 */
 	if (valid > 0 && any_match && contradiction && !dist_match) {
-		const struct abisa_hyp *h0 = &v->hyp[0];
-		int64_t a = h0->base + (int64_t)ABISA_FRAMES_PER_WINDOW * (h0->k_final + 1) + h0->shift;
-		int64_t b = h0->base + (int64_t)ABISA_FRAMES_PER_WINDOW * t->ctr * n + h0->shift;
+		const struct abisa_hyp *h0 = &v->u.v1.hyp[0];
+		int64_t a = h0->base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * (h0->k_final + 1) +
+			    h0->shift;
+		int64_t b = h0->base + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * t->ctr * n + h0->shift;
 		bool gap = !abisa_v_pa_observed(v, a, b - 1, 1);
 
 		for (int64_t s = a; s < b && !gap; s++) {
@@ -2383,9 +2407,9 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 	    abisa_lag_present(t->p.f.lag_field) && t->t_slot != ABISA_NONE) {
 		int64_t lo, hi;
 		int i_last = (int)(t->ctr * n + n - 1 - k0[0]);
-		int64_t newest = v->hyp[0].base +
-				 (int64_t)ABISA_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
-				 v->dp[0].shift[i_last] + 4;
+		int64_t newest = v->u.v1.hyp[0].base +
+				 (int64_t)ABISA_V1_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
+				 v->u.v1.dp[0].shift[i_last] + 4;
 
 		acq_range(v, t, false, &lo, &hi);
 		if ((newest < lo - 2 || newest > hi + 2) && try_reanchor(v, t, committed_any, now_us)) {
@@ -2406,7 +2430,7 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 		 * content placed by a guess): start over. Only content that is on
 		 * air nowhere while locked is an alteration.
 		 */
-		if (valid == 0 || v->n_hyp != 1 || !v->hyp[0].anchored) {
+		if (valid == 0 || v->n_hyp != 1 || !v->u.v1.hyp[0].anchored) {
 			start_over(v, t, now_us);
 			return;
 		}
@@ -2436,12 +2460,13 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 		int ig0 = (int)(t->ctr * n - k0[g]);
 		bool pend = false;
 
-		if (nwh[g] < 0 || v->dp[g].tamper != 0 || ig0 < 0 || v->dp[g].last_dist < ig0) {
+		if (nwh[g] < 0 || v->u.v1.dp[g].tamper != 0 || ig0 < 0 ||
+		    v->u.v1.dp[g].last_dist < ig0) {
 			continue;
 		}
 		for (int i = ig0; i < nwh[g] && !pend; i++) {
 			for (uint8_t b = 0; b < nbc_keep; b++) {
-				pend = pend || v->dp[g].res[i][b] == ABISA_H_PENDING;
+				pend = pend || v->u.v1.dp[g].res[i][b] == ABISA_H_PENDING;
 			}
 		}
 		clean_dist = !pend;
@@ -2454,26 +2479,26 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 		if (nwh[h] < 0) {
 			continue;
 		}
-		if (v->dp[h].tamper != min_t) {
-			int ld = v->dp[h].last_dist;
+		if (v->u.v1.dp[h].tamper != min_t) {
+			int ld = v->u.v1.dp[h].last_dist;
 
 			if (i_first >= 0 && ld >= i_first) {
 				int64_t kw = k0[h] + ld;
-				int64_t s_h = v->hyp[h].base +
-					      (int64_t)ABISA_FRAMES_PER_WINDOW * kw +
-					      v->dp[h].shift[ld];
+				int64_t s_h = v->u.v1.hyp[h].base +
+					      (int64_t)ABISA_V1_FRAMES_PER_WINDOW * kw +
+					      v->u.v1.dp[h].shift[ld];
 				bool same = false;
 
 				for (unsigned int g = 0; g < v->n_hyp && !same; g++) {
 					int ig = (int)(kw - k0[g]);
 
-					if (nwh[g] < 0 || v->dp[g].tamper != min_t ||
+					if (nwh[g] < 0 || v->u.v1.dp[g].tamper != min_t ||
 					    ig < 0 || ig >= nwh[g]) {
 						continue;
 					}
-					same = v->hyp[g].base +
-					       (int64_t)ABISA_FRAMES_PER_WINDOW * kw +
-					       v->dp[g].shift[ig] == s_h;
+					same = v->u.v1.hyp[g].base +
+					       (int64_t)ABISA_V1_FRAMES_PER_WINDOW * kw +
+					       v->u.v1.dp[g].shift[ig] == s_h;
 				}
 				if (!same) {
 					t->suspect = true;
@@ -2481,13 +2506,13 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 			}
 			continue;
 		}
-		if (clean_dist && !v->hyp[h].anchored && i_first >= 0 &&
-		    v->dp[h].last_match < i_first) {
+		if (clean_dist && !v->u.v1.hyp[h].anchored && i_first >= 0 &&
+		    v->u.v1.dp[h].last_match < i_first) {
 			bool pend = false;
 
 			for (int i = i_first; i < nwh[h] && !pend; i++) {
 				for (uint8_t b = 0; b < nbc_keep; b++) {
-					pend = pend || v->dp[h].res[i][b] == ABISA_H_PENDING;
+					pend = pend || v->u.v1.dp[h].res[i][b] == ABISA_H_PENDING;
 				}
 			}
 			if (pend) {
@@ -2495,8 +2520,8 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 			}
 		}
 		if (kept != h) {
-			v->hyp[kept] = v->hyp[h];
-			v->dp[kept] = v->dp[h];
+			v->u.v1.hyp[kept] = v->u.v1.hyp[h];
+			v->u.v1.dp[kept] = v->u.v1.dp[h];
 			k0[kept] = k0[h];
 			nwh[kept] = nwh[h];
 		}
@@ -2513,7 +2538,7 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 	/* Merge hypotheses that converged. */
 	for (unsigned int a = 0; a < v->n_hyp; a++) {
 		for (unsigned int b = a + 1; b < v->n_hyp;) {
-			struct abisa_hyp *x = &v->hyp[a], *y = &v->hyp[b];
+			struct abisa_hyp *x = &v->u.v1.hyp[a], *y = &v->u.v1.hyp[b];
 
 			if (x->k_final == y->k_final && x->base + x->shift == y->base + y->shift) {
 				x->anchored = x->anchored || y->anchored;
@@ -2522,18 +2547,18 @@ static void track(struct abisa_verifier *v, struct abisa_tracked *t, int64_t now
 					x->k_dist = y->k_dist;
 					x->shift_dist = y->shift_dist;
 				}
-				v->hyp[b] = v->hyp[v->n_hyp - 1];
+				v->u.v1.hyp[b] = v->u.v1.hyp[v->n_hyp - 1];
 				v->n_hyp--;
 			} else {
 				b++;
 			}
 		}
 	}
-	if (v->n_hyp == 1 && v->hyp[0].tentative == TENT_NONE &&
-	    v->hyp[0].k_dist != ABISA_NONE && v->hyp[0].k_dist >= t->ctr * n) {
-		v->hyp[0].anchored = true;
+	if (v->n_hyp == 1 && v->u.v1.hyp[0].tentative == TENT_NONE &&
+	    v->u.v1.hyp[0].k_dist != ABISA_NONE && v->u.v1.hyp[0].k_dist >= t->ctr * n) {
+		v->u.v1.hyp[0].anchored = true;
 	}
-	if (v->n_hyp == 1 && v->hyp[0].anchored) {
+	if (v->n_hyp == 1 && v->u.v1.hyp[0].anchored) {
 		if (!v->locked) {
 			v->locked = true;
 			abisa_v_info(v, ABISA_INFO_LOCKED, 0, now_us);
@@ -2568,9 +2593,9 @@ static bool frames_ready(const struct abisa_verifier *v, const struct abisa_trac
 		need = hi + R;
 	} else {
 		for (unsigned int h = 0; h < v->n_hyp; h++) {
-			int64_t e = v->hyp[h].base +
-				    (int64_t)ABISA_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
-				    v->hyp[h].shift + 4 + R;
+			int64_t e = v->u.v1.hyp[h].base +
+				    (int64_t)ABISA_V1_FRAMES_PER_WINDOW * (t->ctr * n + n - 1) +
+				    v->u.v1.hyp[h].shift + 4 + R;
 			if (need == ABISA_NONE || e > need) {
 				need = e;
 			}
@@ -2606,7 +2631,7 @@ static struct abisa_tracked *oldest_waiting(struct abisa_verifier *v)
 	struct abisa_tracked *o = NULL;
 
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		struct abisa_tracked *t = &v->tracked[i];
+		struct abisa_tracked *t = &v->u.v1.tracked[i];
 
 		if (t->used && t->state == TS_WAIT && (o == NULL || t->ctr < o->ctr)) {
 			o = t;
@@ -2633,12 +2658,13 @@ void abisa_track_deadlines(struct abisa_verifier *v, int64_t now_us)
 		place(v, t, now_us);
 	}
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		t = &v->tracked[i];
+		t = &v->u.v1.tracked[i];
 		if (!t->used || t->state != TS_PLACED) {
 			continue;
 		}
-		int64_t due = (int64_t)ABISA_FRAMES_PER_WINDOW * t->p.f.hashes_per_bis * iv_us(v) +
-			      (int64_t)v->cfg.deadline_ms * 1000;
+		int64_t due =
+			(int64_t)ABISA_V1_FRAMES_PER_WINDOW * t->p.f.hashes_per_bis * iv_us(v) +
+			(int64_t)v->cfg.deadline_ms * 1000;
 
 		if (abisa_v_dt(now_us, t->arrival_us) >= due) {
 			close_payload(v, t, ABISA_H_UNRESOLVED, now_us);
@@ -2659,17 +2685,17 @@ void abisa_track_new(struct abisa_verifier *v, const struct abisa_payload *p, in
 	struct abisa_tracked *t = NULL;
 
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		if (!v->tracked[i].used) {
-			t = &v->tracked[i];
+		if (!v->u.v1.tracked[i].used) {
+			t = &v->u.v1.tracked[i];
 			break;
 		}
 	}
 	if (t == NULL) {
-		struct abisa_tracked *o = &v->tracked[0];
+		struct abisa_tracked *o = &v->u.v1.tracked[0];
 
 		for (unsigned int i = 1; i < ABISA_MAX_TRACKED; i++) {
-			if (v->tracked[i].ctr < o->ctr) {
-				o = &v->tracked[i];
+			if (v->u.v1.tracked[i].ctr < o->ctr) {
+				o = &v->u.v1.tracked[i];
 			}
 		}
 		close_payload(v, o, o->state == TS_WAIT ? ABISA_H_NOFRAMES : ABISA_H_UNRESOLVED,
@@ -2685,14 +2711,14 @@ void abisa_track_new(struct abisa_verifier *v, const struct abisa_payload *p, in
 	t->arrival_us = now_us;
 	t->missed_pa = missed_pa;
 	t->start_slot = ABISA_NONE;
-	v->newest_tracked = (int)(t - v->tracked);
+	v->newest_tracked = (int)(t - v->u.v1.tracked);
 	abisa_track_frames(v, now_us);
 }
 
 void abisa_track_segment_break(struct abisa_verifier *v, int64_t now_us)
 {
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		struct abisa_tracked *t = &v->tracked[i];
+		struct abisa_tracked *t = &v->u.v1.tracked[i];
 
 		if (t->used) {
 			close_payload(v, t,
@@ -2717,7 +2743,7 @@ void abisa_track_segment_break(struct abisa_verifier *v, int64_t now_us)
 void abisa_track_finalize_all(struct abisa_verifier *v, int64_t now_us)
 {
 	for (unsigned int i = 0; i < ABISA_MAX_TRACKED; i++) {
-		struct abisa_tracked *t = &v->tracked[i];
+		struct abisa_tracked *t = &v->u.v1.tracked[i];
 
 		if (t->used) {
 			close_payload(v, t,
@@ -2733,7 +2759,9 @@ void abisa_track_finalize_all(struct abisa_verifier *v, int64_t now_us)
 
 void abisa_track_clear(struct abisa_verifier *v)
 {
-	memset(v->tracked, 0, sizeof(v->tracked));
+	if (v->stream_version == ABISA_VERSION_1) {
+		memset(v->u.v1.tracked, 0, sizeof(v->u.v1.tracked));
+	}
 	v->n_hyp = 0;
 	v->seg_break = true;
 	v->locked = false;

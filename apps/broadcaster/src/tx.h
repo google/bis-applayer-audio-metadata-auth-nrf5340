@@ -20,8 +20,8 @@
  *   callback (and a 10ms timeout as the idle clock), drives the TX side of
  *   the engine: LC3 encoding and bt_bap_stream_send(). No crypto.
  * - PA writer (pa_writer.c, low priority): owns every PSA call (boot
- *   known-answer tests, CMAC, Ed25519) and drives the writer side of the
- *   engine, which ends in bt_le_per_adv_set_data().
+ *   known-answer tests, CMAC or SHA-256, Ed25519) and drives the writer side
+ *   of the engine, which ends in bt_le_per_adv_set_data().
  * - main (main.c): Bluetooth setup, then LEDs; the shell (shell_tx.c).
  */
 #ifndef ABISA_TX_APP_H
@@ -32,6 +32,7 @@
 
 #include <zephyr/bluetooth/audio/bap.h>
 #include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/sys/util.h>
 
 #include "abisa/abisa_signal.h"
 #include "abisa/abisa_tx.h"
@@ -39,6 +40,16 @@
 #define TX_NUM_BIS     CONFIG_ABISA_TX_NUM_BIS
 #define TX_SDU_LEN     40u
 #define TX_SDU_US      10000u
+/* N of each payload version, and the larger of their ABISA ADs (abisa proto switches live). */
+#define TX_V1_N        CONFIG_ABISA_TX_HASHES_PER_BIS
+#define TX_V2_N        CONFIG_ABISA_TX_V2_WINDOWS_PER_BIS
+#define TX_V1_AD_SIZE  ABISA_V1_AD_SIZE(TX_NUM_BIS, TX_V1_N)
+#define TX_V2_AD_SIZE  ABISA_V2_AD_SIZE(TX_NUM_BIS, TX_V2_N)
+#define TX_AD_MAX      MAX(TX_V1_AD_SIZE, TX_V2_AD_SIZE)
+/* One payload's audio, per version, and the shorter of the two. */
+#define TX_V1_PERIOD_US ((uint32_t)TX_V1_N * ABISA_V1_FRAMES_PER_WINDOW * TX_SDU_US)
+#define TX_V2_PERIOD_US ((uint32_t)TX_V2_N * ABISA_V2_FRAMES_PER_WINDOW * TX_SDU_US)
+#define TX_PERIOD_MIN_US MIN(TX_V1_PERIOD_US, TX_V2_PERIOD_US)
 
 /* The engine, shared by both threads through its port lock. */
 extern struct abisa_tx g_tx;

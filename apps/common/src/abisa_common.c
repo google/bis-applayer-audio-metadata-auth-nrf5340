@@ -25,10 +25,12 @@
 #include "abisa_common.h"
 
 /*
- * Acceptance A8: CMAC and Ed25519 must run on the CryptoCell-312 (CC3XX
- * driver). Ed25519's SHA-512 comes from the Oberon driver, which is expected.
+ * Acceptance A8: CMAC (payload version 1), SHA-256 (version 2) and Ed25519
+ * must run on the CryptoCell-312 (CC3XX driver). Ed25519's SHA-512 comes
+ * from the Oberon driver, which is expected.
  */
 BUILD_ASSERT(IS_ENABLED(CONFIG_PSA_NEED_CC3XX_CMAC), "CMAC must use the CC3XX driver");
+BUILD_ASSERT(IS_ENABLED(CONFIG_PSA_NEED_CC3XX_SHA_256), "SHA-256 must use the CC3XX driver");
 BUILD_ASSERT(IS_ENABLED(CONFIG_PSA_NEED_CC3XX_PURE_EDDSA_TWISTED_EDWARDS_255),
 	     "Ed25519 must use the CC3XX driver");
 
@@ -53,7 +55,35 @@ static const uint8_t kat_ad[98] = {
 	0xb9, 0x6d, 0x80, 0x82, 0x3d, 0xdc, 0xcd, 0x22, 0xba, 0x89, 0x61, 0xa5, 0x76, 0xc5,
 	0xb0, 0xce, 0x01, 0x69, 0x0c, 0x09, 0xbf, 0xae, 0xf9, 0xc2, 0xa2, 0x5c, 0xea, 0x0a,
 };
+
+/* tests/vectors b1_n2_sdu40 of payload version 2, signed with the test key. */
+static const uint8_t kat_ad_v2[98] = {
+	0x61, 0xff, 0xff, 0xff, 0x02, 0x56, 0x34, 0x12, 0x80, 0x7d, 0x2f, 0x69, 0x2a, 0x00,
+	0x03, 0x80, 0x01, 0x02, 0xb4, 0xf1, 0xba, 0x15, 0xaf, 0xfb, 0x45, 0x06, 0x09, 0xca,
+	0xf1, 0x08, 0xd8, 0xbe, 0xd4, 0x55, 0x44, 0x3c, 0x8c, 0xe1, 0xd8, 0x36, 0x0c, 0x9b,
+	0x85, 0x50, 0x1d, 0xe3, 0x43, 0x6d, 0x06, 0x27, 0x83, 0x4a, 0x7a, 0x60, 0x53, 0xdc,
+	0x43, 0xa9, 0xdc, 0xe3, 0x74, 0xf3, 0x8b, 0xf4, 0x84, 0xd1, 0x18, 0x78, 0x0d, 0xad,
+	0xad, 0x39, 0x8c, 0x24, 0x4b, 0xc0, 0x27, 0x5e, 0x9e, 0x5d, 0xf5, 0x62, 0x09, 0xcc,
+	0x7e, 0x05, 0x27, 0x77, 0x5c, 0x41, 0x3a, 0xcd, 0x7d, 0x60, 0x57, 0x88, 0x6f, 0x01,
+};
 #endif
+
+/*
+ * The reference vectors of payload version 2: SHA-256(salt || 400 octets),
+ * first 8 octets, for Broadcast_ID 0x123456, Timestamp 0x692F7D80, Counter
+ * 42 and BIS_index 1. Window_index 0 over 400 zero octets, Window_index 1
+ * over the ramp 00 01 .. FF 00 .. 8F. The third value is what window 0 gives
+ * with the salt's Broadcast_ID and Timestamp big-endian: it must not come out.
+ */
+static const uint8_t sha_win0_expect[ABISA_V2_HASH_LEN] = {
+	0x01, 0x15, 0xe0, 0x3a, 0x70, 0xd8, 0x53, 0x17,
+};
+static const uint8_t sha_win1_expect[ABISA_V2_HASH_LEN] = {
+	0xbb, 0x49, 0x29, 0xf3, 0xee, 0xd7, 0x85, 0x5f,
+};
+static const uint8_t sha_big_endian[ABISA_V2_HASH_LEN] = {
+	0x5b, 0x59, 0xf1, 0xcd, 0xbe, 0xb8, 0x53, 0x27,
+};
 
 static uint8_t trusted[2][ABISA_KEY_LEN];
 static size_t n_trusted;
@@ -119,6 +149,39 @@ static uint32_t us_since(uint32_t c0)
 	return k_cyc_to_us_floor32(k_cycle_get_32() - c0);
 }
 
+/* The salted SHA-256 window hash of payload version 2 against its reference vectors. */
+static int selftest_sha256(const struct abisa_crypto *ops)
+{
+	static uint8_t audio[ABISA_V2_FRAMES_PER_WINDOW * 40u]; /* 10 SDUs of LC3 16_2_1 */
+	struct abisa_buf frames[ABISA_V2_FRAMES_PER_WINDOW];
+	uint8_t salt[ABISA_V2_SALT_LEN], h0[ABISA_V2_HASH_LEN], h1[ABISA_V2_HASH_LEN];
+	uint32_t c0, us;
+	int r0, r1;
+
+	for (unsigned int i = 0; i < ABISA_V2_FRAMES_PER_WINDOW; i++) {
+		frames[i].p = &audio[40u * i];
+		frames[i].len = 40;
+	}
+	memset(audio, 0, sizeof(audio));
+	abisa_v2_salt(salt, 0x123456u, 0x692F7D80u, 42, 1, 0);
+	c0 = k_cycle_get_32();
+	r0 = abisa_v2_window_hash(ops, salt, frames, h0);
+	us = us_since(c0);
+	for (unsigned int i = 0; i < sizeof(audio); i++) {
+		audio[i] = (uint8_t)i;
+	}
+	abisa_v2_salt(salt, 0x123456u, 0x692F7D80u, 42, 1, 1);
+	r1 = abisa_v2_window_hash(ops, salt, frames, h1);
+	if (r0 != 0 || r1 != 0 || memcmp(h0, sha_win0_expect, sizeof(h0)) != 0 ||
+	    memcmp(h1, sha_win1_expect, sizeof(h1)) != 0 ||
+	    memcmp(h0, sha_big_endian, sizeof(h0)) == 0) {
+		abisa_log('#', "KAT", "sha256=FAIL %d %d", r0, r1);
+		return 1;
+	}
+	abisa_log('#', "KAT", "sha256=ok us=%u", us);
+	return 0;
+}
+
 static int selftest(struct abisa_psa *psa, struct abisa_crypto *ops, bool sign)
 {
 	int fails = 0;
@@ -142,6 +205,7 @@ static int selftest(struct abisa_psa *psa, struct abisa_crypto *ops, bool sign)
 	} else {
 		abisa_log('#', "KAT", "cmac=ok us=%u", us_since(c0));
 	}
+	fails += selftest_sha256(ops);
 
 	/*
 	 * RFC 8032 TEST 2 (1-octet message from core/crypto/abisa_crypto_psa.c;
@@ -203,6 +267,18 @@ static int selftest(struct abisa_psa *psa, struct abisa_crypto *ops, bool sign)
 	} else {
 		abisa_log('#', "KAT", "payload=ok st=%d,%d", (int)st_msg, (int)st_sig);
 	}
+	/* The same for a version 2 payload: it verifies, and not with a signed octet flipped. */
+	BUILD_ASSERT(sizeof(kat_ad_v2) == sizeof(kat_ad), "both test payloads are 98 octets");
+	memcpy(ad, kat_ad_v2, sizeof(ad));
+	r = abisa_verify_ad(ops, keys, 1, ad, sizeof(ad));
+	ad[20] ^= 1;
+	r2 = abisa_verify_ad(ops, keys, 1, ad, sizeof(ad));
+	if (r != 0 || r2 != -1) {
+		fails++;
+		abisa_log('#', "KAT", "payload_v2=FAIL %d %d", r, r2);
+	} else {
+		abisa_log('#', "KAT", "payload_v2=ok");
+	}
 	if (sign) {
 		uint8_t pub[ABISA_KEY_LEN];
 
@@ -260,20 +336,36 @@ void abisa_common_banner(const char *app)
 	}
 }
 
+static void log_line(char *line, size_t size, char side, const char *tag, const char *fmt,
+		     va_list ap)
+{
+	int n = snprintk(line, size, "%llu %c %s ", (unsigned long long)k_uptime_get(), side, tag);
+
+	if (n < 0 || n >= (int)size) {
+		return;
+	}
+	vsnprintk(line + n, size - (size_t)n, fmt, ap);
+	printk("%s\n", line);
+}
+
 void abisa_log(char side, const char *tag, const char *fmt, ...)
 {
 	char line[200];
-	int n = snprintk(line, sizeof(line), "%llu %c %s ", (unsigned long long)k_uptime_get(),
-			 side, tag);
 	va_list ap;
 
-	if (n < 0 || n >= (int)sizeof(line)) {
-		return;
-	}
 	va_start(ap, fmt);
-	vsnprintk(line + n, sizeof(line) - (size_t)n, fmt, ap);
+	log_line(line, sizeof(line), side, tag, fmt, ap);
 	va_end(ap);
-	printk("%s\n", line);
+}
+
+void abisa_log_long(char side, const char *tag, const char *fmt, ...)
+{
+	char line[352];
+	va_list ap;
+
+	va_start(ap, fmt);
+	log_line(line, sizeof(line), side, tag, fmt, ap);
+	va_end(ap);
 }
 
 char *abisa_hex(char *buf, const uint8_t *p, size_t len)

@@ -42,8 +42,15 @@ void abisa_common_banner(const char *app);
 /* True when the ABISA test key is compiled in. */
 bool abisa_common_test_key(void);
 
-/* One log line: "<uptime ms> <side> <tag> <fields>" (docs/log_format.md). */
+/* One log line: "<uptime ms> <side> <tag> <fields>" (docs/log_format.md), up to 199 characters. */
 void abisa_log(char side, const char *tag, const char *fmt, ...)
+	__attribute__((format(printf, 3, 4)));
+
+/*
+ * The same for the few lines that run longer (the assistant's STAT line), up
+ * to 351 characters: call it from a thread with stack to spare.
+ */
+void abisa_log_long(char side, const char *tag, const char *fmt, ...)
 	__attribute__((format(printf, 3, 4)));
 
 /* Format bytes as hex into buf (2*len+1 octets). Returns buf. */

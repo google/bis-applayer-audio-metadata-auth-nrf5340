@@ -35,3 +35,15 @@ tests:
       - abisa
       - zephyr
       - broadcaster
+  abisa.zephyr.pa_writer.no_sha:
+    platform_allow:
+      - native_sim
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim
+    extra_configs:
+      - CONFIG_TEST_PA_WRITER_NO_SHA=y
+    tags:
+      - abisa
+      - zephyr
+      - broadcaster

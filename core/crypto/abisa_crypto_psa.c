@@ -49,11 +49,11 @@ static bool failed(struct abisa_psa *s, psa_status_t st)
  * AES-128-CMAC. This is an intentional v1 choice (AES-128, the block cipher
  * under AES-CMAC, is widely available in Bluetooth Controllers), not an
  * implementation bug: see the cmac4 comment in abisa_crypto.h, and
- * SECURITY.md for the threat-model limit and the planned next-version salted
- * truncated SHA-256 upgrade.
+ * SECURITY.md for the threat-model limit that version 2's salted truncated
+ * SHA-256 removes.
  */
 static int psa_cmac4(void *ctx, const struct abisa_buf *parts, size_t n_parts,
-		     uint8_t out[ABISA_HASH_LEN])
+		     uint8_t out[ABISA_V1_HASH_LEN])
 {
 	struct abisa_psa *s = ctx;
 	psa_mac_operation_t op = PSA_MAC_OPERATION_INIT;
@@ -74,7 +74,62 @@ static int psa_cmac4(void *ctx, const struct abisa_buf *parts, size_t n_parts,
 		psa_mac_abort(&op);
 		return -1;
 	}
-	memcpy(out, mac, ABISA_HASH_LEN);
+	memcpy(out, mac, ABISA_V1_HASH_LEN);
+	return 0;
+}
+
+/*
+ * Compute the 8-octet ABISA v2 window hash primitive with PSA_ALG_SHA_256
+ * (hardware-accelerated on the nRF5340's CryptoCell-312): the first 8 octets
+ * of the digest over the parts (the salt, then the window's SDUs), in digest
+ * order. The 410 octets of a 16_2_1 window are gathered and hashed in one
+ * call, which costs the driver one hardware operation instead of 11; longer
+ * input goes part by part.
+ */
+static int psa_sha256_8(void *ctx, const struct abisa_buf *parts, size_t n_parts,
+			uint8_t out[ABISA_V2_HASH_LEN])
+{
+	struct abisa_psa *s = ctx;
+	psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+	uint8_t digest[PSA_HASH_LENGTH(PSA_ALG_SHA_256)];
+	size_t digest_len = 0, total = 0;
+
+	for (size_t i = 0; i < n_parts; i++) {
+		total += parts[i].len;
+	}
+	if (total <= sizeof(s->hash_in)) {
+		size_t at = 0;
+
+		for (size_t i = 0; i < n_parts; i++) {
+			if (parts[i].len > 0) {
+				memcpy(&s->hash_in[at], parts[i].p, parts[i].len);
+				at += parts[i].len;
+			}
+		}
+		if (failed(s, psa_hash_compute(PSA_ALG_SHA_256, s->hash_in, total, digest,
+					       sizeof(digest), &digest_len)) ||
+		    digest_len != sizeof(digest)) {
+			return -1;
+		}
+		memcpy(out, digest, ABISA_V2_HASH_LEN);
+		return 0;
+	}
+	if (failed(s, psa_hash_setup(&op, PSA_ALG_SHA_256))) {
+		return -1;
+	}
+	for (size_t i = 0; i < n_parts; i++) {
+		if (parts[i].len > 0 &&
+		    failed(s, psa_hash_update(&op, parts[i].p, parts[i].len))) {
+			psa_hash_abort(&op);
+			return -1;
+		}
+	}
+	if (failed(s, psa_hash_finish(&op, digest, sizeof(digest), &digest_len)) ||
+	    digest_len != sizeof(digest)) {
+		psa_hash_abort(&op);
+		return -1;
+	}
+	memcpy(out, digest, ABISA_V2_HASH_LEN);
 	return 0;
 }
 
@@ -228,6 +283,7 @@ int abisa_psa_init(struct abisa_psa *s, struct abisa_crypto *ops, const uint8_t 
 	}
 	ops->ctx = s;
 	ops->cmac4 = psa_cmac4;
+	ops->sha256_8 = psa_sha256_8;
 	ops->ed25519_verify = psa_ed25519_verify;
 	ops->ed25519_sign = seed != NULL ? psa_ed25519_sign : NULL;
 	return 0;

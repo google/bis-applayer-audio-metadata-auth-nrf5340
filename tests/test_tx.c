@@ -106,6 +106,11 @@ struct world {
 
 static struct world *w;
 
+/* The payload version the next world starts with; its N is world_start()'s n. */
+static uint8_t g_proto = ABISA_VERSION_1;
+/* The counter of the next world's first payload. */
+static uint16_t g_first_counter = 100;
+
 /* ---- fake app ---- */
 
 static void fake_frame(uint32_t ord, uint8_t bis, uint8_t *out)
@@ -391,7 +396,9 @@ static void world_start_ex(uint8_t num_bis, uint8_t n, uint32_t spacing_ms, bool
 		.crypto = &c,
 		.broadcast_id = 0xABCDEF,
 		.num_bis = num_bis,
-		.hashes_per_bis = n,
+		.proto = g_proto,
+		.hashes_per_bis = g_proto == ABISA_VERSION_1 ? n : 4,
+		.v2_windows_per_bis = g_proto == ABISA_VERSION_2 ? n : 2,
 		.sdu_len = SDU,
 		.sdu_interval_us = 10000,
 		.queue_depth = 2,
@@ -400,7 +407,7 @@ static void world_start_ex(uint8_t num_bis, uint8_t n, uint32_t spacing_ms, bool
 		/* The pipelined fake completes just before an event, like the SDC. */
 		.slip_phase_us = pipe > 0 ? -5000 : 5000,
 		.spacing_ms = spacing_ms,
-		.first_counter = 100,
+		.first_counter = g_first_counter,
 		.ts_base = 0,
 		.hash_on = true,
 		.lag_on = true,
@@ -471,29 +478,45 @@ static int hseq_index(uint32_t f)
 	return -1;
 }
 
-/* The hashes a payload starting at hashed ordinal f must carry. */
-static bool expected_hashes(uint32_t f, uint8_t (*out)[4], uint32_t *newest)
+/*
+ * The hashes payload p, starting at hashed ordinal f, must carry: 4 octets of
+ * AES-CMAC over 5 frames (version 1), or 8 octets of SHA-256 over the
+ * payload's salt and 10 frames (version 2). out holds them in AD order.
+ */
+static bool expected_hashes(const struct abisa_payload *p, uint32_t f, uint8_t *out,
+			    uint32_t *newest)
 {
-	uint8_t b_n = w->cfg.num_bis, n = w->cfg.hashes_per_bis;
+	const uint8_t b_n = p->f.num_bis, n = p->f.hashes_per_bis;
+	const unsigned int fpw = abisa_frames_per_window(p->f.version);
+	const unsigned int hl = abisa_hash_len(p->f.version);
 	int j = hseq_index(f);
 
-	if (j < 0 || (uint32_t)j + 5u * n > w->n_hseq) {
+	if (j < 0 || (uint32_t)j + fpw * n > w->n_hseq) {
 		return false;
 	}
 	for (uint8_t b = 0; b < b_n; b++) {
 		for (uint8_t k = 0; k < n; k++) {
-			uint8_t sdu[5][SDU];
-			struct abisa_buf parts[5];
+			uint8_t sdu[ABISA_MAX_FRAMES_PER_WINDOW][SDU];
+			struct abisa_buf parts[ABISA_MAX_FRAMES_PER_WINDOW];
+			uint8_t *h = &out[hl * (b * n + k)];
 
-			for (int i = 0; i < 5; i++) {
-				frame_content(w->hseq[j + 5 * k + i], b, sdu[i]);
+			for (unsigned int i = 0; i < fpw; i++) {
+				frame_content(w->hseq[(unsigned int)j + fpw * k + i], b, sdu[i]);
 				parts[i].p = sdu[i];
 				parts[i].len = SDU;
 			}
-			c.cmac4(c.ctx, parts, 5, out[b * n + k]);
+			if (p->f.version == ABISA_VERSION_2) {
+				uint8_t salt[ABISA_V2_SALT_LEN];
+
+				abisa_v2_salt(salt, p->f.broadcast_id, p->f.timestamp,
+					      (uint8_t)p->f.counter, (uint8_t)(b + 1u), k);
+				abisa_v2_window_hash(&c, salt, parts, h);
+			} else {
+				c.cmac4(c.ctx, parts, 5, h);
+			}
 		}
 	}
-	*newest = w->hseq[j + 5 * n - 1];
+	*newest = w->hseq[(unsigned int)j + fpw * n - 1u];
 	return true;
 }
 
@@ -502,7 +525,7 @@ static bool check_payload(const struct pay_rec *r)
 {
 	const struct pa_write *pw = &w->pa[r->pa];
 	struct abisa_payload p;
-	uint8_t exp[ABISA_MAX_HASHES][4];
+	uint8_t exp[ABISA_MAX_HASH_OCTETS];
 	uint32_t newest = 0;
 	bool ok = true;
 
@@ -510,14 +533,16 @@ static bool check_payload(const struct pay_rec *r)
 		fprintf(stderr, "c=%u doesn't parse\n", r->c);
 		return false;
 	}
+	const unsigned int hl = abisa_hash_len(p.f.version);
+
 	ok &= p.f.counter == r->c && p.f.broadcast_id == 0xABCDEF && p.f.timestamp == r->ts;
 	ok &= abisa_verify_ad(&c, (const uint8_t(*)[32])pub, 1, pw->ad, pw->len) == 0;
-	if (!expected_hashes(r->f, exp, &newest)) {
+	if (!expected_hashes(&p, r->f, exp, &newest)) {
 		fprintf(stderr, "c=%u: frames from %lu not known\n", r->c, (unsigned long)r->f);
 		return false;
 	}
-	for (unsigned int i = 0; i < (unsigned int)w->cfg.num_bis * w->cfg.hashes_per_bis; i++) {
-		if (memcmp(p.ad + ABISA_OFF_HASHES + 4 * i, exp[i], 4) != 0) {
+	for (unsigned int i = 0; i < (unsigned int)p.f.num_bis * p.f.hashes_per_bis; i++) {
+		if (memcmp(p.ad + ABISA_OFF_HASHES + hl * i, &exp[hl * i], hl) != 0) {
 			fprintf(stderr, "c=%u hash %u differs\n", r->c, i);
 			ok = false;
 		}
@@ -624,7 +649,7 @@ static void test_two_bis(void)
 	run(300);
 	CHECK(w->n_pay >= 13);
 	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
-	CHECK_EQ(w->pa[0].len, ABISA_AD_SIZE(2, 4));
+	CHECK_EQ(w->pa[0].len, ABISA_V1_AD_SIZE(2, 4));
 	world_end();
 }
 
@@ -1029,7 +1054,7 @@ static void test_pa_faults(void)
 	run(60);
 	CHECK_EQ(fault("bcid 1"), 0);
 	run(30);
-	CHECK_EQ(fault("version 2 1"), 0);
+	CHECK_EQ(fault("version 3 1"), 0);
 	run(30);
 	CHECK_EQ(fault("version 1"), -EINVAL);
 	for (uint32_t i = 0; i < w->n_pay; i++) {
@@ -1046,7 +1071,7 @@ static void test_pa_faults(void)
 			CHECK_EQ(abisa_verify_ad(&c, (const uint8_t(*)[32])pub, 1, pw->ad, pw->len), 0);
 			bcid++;
 		} else if (r == ABISA_WIRE_UNSUPPORTED_VERSION) {
-			CHECK_EQ(pw->ad[ABISA_OFF_VERSION], 2);
+			CHECK_EQ(pw->ad[ABISA_OFF_VERSION], 3);
 			CHECK_EQ(abisa_verify_ad(&c, (const uint8_t(*)[32])pub, 1, pw->ad, pw->len), 0);
 			ver++;
 		}
@@ -1420,6 +1445,7 @@ static void test_start_hash_off(void)
 		.encode = p_encode, .send = p_send, .write_pa = p_write_pa, .log = p_log};
 	w->cfg = (struct abisa_tx_cfg){
 		.port = &w->port, .user = w, .crypto = &c, .broadcast_id = 0xABCDEF, .num_bis = 1,
+		.proto = ABISA_VERSION_1,
 		.hashes_per_bis = 4, .sdu_len = SDU, .sdu_interval_us = 10000, .queue_depth = 3,
 		.spacing_ms = 100, .hash_on = false, .lag_on = true};
 	CHECK_EQ(abisa_tx_init(&w->tx, &w->cfg), 0);
@@ -1440,12 +1466,472 @@ static void test_start_hash_off(void)
 	world_end();
 }
 
+/* ---- version 2 payloads ---- */
+
+/* Start a world that builds version 2 payloads with N windows per BIS. */
+static void world_start_v2(uint8_t num_bis, uint8_t n, uint16_t first_counter)
+{
+	g_proto = ABISA_VERSION_2;
+	g_first_counter = first_counter;
+	world_start(num_bis, n, 100);
+	g_proto = ABISA_VERSION_1;
+	g_first_counter = 100;
+}
+
+/* The AD of written payload i, parsed. */
+static enum abisa_wire_result pay_parse(uint32_t i, struct abisa_payload *p)
+{
+	const struct pa_write *pw = &w->pa[w->pay[i].pa];
+
+	return abisa_wire_parse(pw->ad, pw->len, p);
+}
+
+/* A receiver's replay rule: is (ts, ctr) new after (ts0, ctr0)? */
+static bool v2_accepts(uint32_t ts0, uint8_t ctr0, uint32_t ts, uint8_t ctr)
+{
+	const uint8_t ahead = (uint8_t)(ctr - ctr0);
+
+	return ts > ts0 || (ts == ts0 && ahead >= 1 && ahead <= ABISA_V2_SAME_TS_MAX);
+}
+
+static void test_v2_clean_stream(void)
+{
+	struct abisa_tx_status st;
+	const char *l;
+
+	world_start_v2(1, 2, 100);
+	run(1100); /* 11 s */
+	CHECK_EQ(null_events(0, w->event), 0);
+	CHECK_EQ(altered_on_air(0, w->event), 0);
+	/* One payload per 200ms (2 windows of 100ms), counters from 100, all valid. */
+	CHECK(w->n_pay >= 54);
+	for (uint32_t i = 0; i < w->n_pay; i++) {
+		const struct pa_write *pw = &w->pa[w->pay[i].pa];
+		struct abisa_payload p;
+
+		CHECK_EQ(w->pay[i].c, 100 + i);
+		CHECK_EQ(w->pay[i].f, 20 * i);
+		CHECK(!w->pay[i].flt);
+		CHECK(w->pay[i].lag & ABISA_LAG_PRESENT);
+		CHECK_EQ(pw->len, 98);
+		CHECK_EQ(pw->ad[ABISA_OFF_LEN], 97);
+		CHECK_EQ(pw->ad[ABISA_OFF_VERSION], 2);
+		CHECK_EQ(pw->ad[ABISA_OFF_V2_RESERVED], 0);
+		CHECK_EQ(pw->ad[ABISA_OFF_NUM_BIS], 1);
+		CHECK_EQ(pw->ad[ABISA_OFF_NUM_HASH], 2);
+		CHECK_EQ(pay_parse(i, &p), ABISA_WIRE_OK);
+		/* The timestamp is the uptime second in which the payload completed. */
+		CHECK(p.f.timestamp >= 1 && p.f.timestamp <= 12);
+		if (i > 0) {
+			CHECK(w->pay[i].ts >= w->pay[i - 1].ts);
+			CHECK(v2_accepts(w->pay[i - 1].ts, (uint8_t)w->pay[i - 1].c, w->pay[i].ts,
+					 (uint8_t)w->pay[i].c));
+		}
+	}
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	CHECK_EQ(w->n_pa, w->n_pay);
+	CHECK(count_logs(
+		      "T INF kind=start bid=abcdef b=1 n=2 sdu=40 q=2 sp=100 hash=1 lag=1 v=2") ==
+	      1);
+	/* T PAY lines carry 2 hashes of 16 hex digits and end with v=2. */
+	l = find_log("T PAY c=100 ");
+	CHECK(l != NULL);
+	if (l != NULL) {
+		const char *h = strstr(l, " h=");
+		size_t len = strlen(l);
+
+		CHECK(h != NULL && strcspn(h + 3, " ") == 33 && h[3 + 16] == ',');
+		CHECK(len > 4 && strcmp(l + len - 4, " v=2") == 0);
+	}
+	CHECK_EQ(count_logs(" v=2"), (int)w->n_pay + 1);
+	CHECK_EQ(count_logs("T PAYH"), 0);
+	CHECK_EQ(count_logs("T ERR"), 0);
+	CHECK_EQ(count_logs("T NOWR"), 0);
+	abisa_tx_get_status(&w->tx, &st);
+	CHECK_EQ(st.proto, ABISA_VERSION_2);
+	CHECK_EQ(st.hashes_per_bis, 2);
+	CHECK_EQ(st.frames_per_payload, 20);
+	CHECK(st.have_last && st.last_counter == w->pay[w->n_pay - 1].c);
+	world_end();
+}
+
+static void test_v2_shapes(void)
+{
+	/* B = 2, N = 2: 114 octets, 4 hashes on the T PAY line. */
+	world_start_v2(2, 2, 0);
+	run(300);
+	CHECK(w->n_pay >= 13);
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	CHECK_EQ(w->pa[0].len, 114);
+	CHECK_EQ(count_logs("T PAYH"), 0);
+	world_end();
+	/* B = 2, N = 3: 130 octets, 30 frames per payload; hashes 4 and 5 go on a T PAYH line. */
+	world_start_v2(2, 3, 0);
+	run(400);
+	CHECK(w->n_pay >= 12);
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	CHECK_EQ(w->pa[0].len, 130);
+	CHECK_EQ(w->pay[1].f, 30);
+	CHECK_EQ(count_logs("T PAYH"), (int)w->n_pay);
+	CHECK(find_log("T PAYH c=0 i=4 h=") != NULL);
+	world_end();
+	/* B = 1, N = 1: 90 octets, a payload every 100ms. */
+	world_start_v2(1, 1, 0);
+	run(300);
+	CHECK(w->n_pay >= 28);
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	CHECK_EQ(w->pa[0].len, 90);
+	world_end();
+}
+
+/* The 8-bit counter wraps 0xFF -> 0x00, and the timestamp moves on with it. */
+static void test_v2_counter_wrap(void)
+{
+	struct abisa_tx_status st;
+	bool wrapped = false;
+
+	world_start_v2(1, 2, 250);
+	run(400);
+	CHECK(w->n_pay >= 18);
+	for (uint32_t i = 0; i < w->n_pay; i++) {
+		/* As sent and as logged: the low 8 bits. */
+		CHECK_EQ(w->pay[i].c, (250 + i) & 0xFF);
+		if (i == 0) {
+			continue;
+		}
+		CHECK(v2_accepts(w->pay[i - 1].ts, (uint8_t)w->pay[i - 1].c, w->pay[i].ts,
+				 (uint8_t)w->pay[i].c));
+		if (w->pay[i].c == 0) {
+			/* 0xFF and 0x00 never share a timestamp. */
+			CHECK_EQ(w->pay[i - 1].c, 0xFF);
+			CHECK(w->pay[i].ts > w->pay[i - 1].ts);
+			wrapped = true;
+		}
+	}
+	CHECK(wrapped);
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	/* Inside, the counter keeps its 16 bits (the resume record saves them). */
+	abisa_tx_get_status(&w->tx, &st);
+	CHECK(st.building_counter > 255);
+	CHECK_EQ(st.last_counter, w->pay[w->n_pay - 1].c);
+	world_end();
+}
+
+/* A pause mid-payload: the partial payload is dropped, never an older one reused. */
+static void test_v2_suspend(void)
+{
+	uint32_t from, k = 0;
+	const char *l;
+	unsigned long f, ms, drop;
+
+	world_start_v2(1, 2, 100);
+	run(103);
+	from = w->event;
+	CHECK_EQ(fault("suspend 0.5"), 0);
+	run(150);
+	CHECK(null_events(from, w->event) >= 49 && null_events(from, w->event) <= 52);
+	l = find_log("T FLT kind=suspend ev=apply");
+	CHECK(l != NULL && sscanf(l, "T FLT kind=suspend ev=apply f=%lu ms=%lu drop=%lu", &f, &ms,
+				  &drop) == 3);
+	CHECK_EQ(drop, 12); /* default position 10 * (N / 2) + 2 */
+	for (uint32_t i = 0; i < w->n_pay; i++) {
+		if (w->pay[i].f > f) {
+			k = i;
+			break;
+		}
+	}
+	CHECK(k > 0);
+	/* The partial used no counter and no timestamp; the next payload starts on resume. */
+	CHECK_EQ(w->pay[k].c, w->pay[k - 1].c + 1);
+	CHECK_EQ(w->pay[k].f, f + 1);
+	CHECK(w->pay[k].ts >= w->pay[k - 1].ts);
+	for (uint32_t i = 1; i < w->n_pay; i++) {
+		/* Every write is a new (Timestamp, Counter): nothing signed earlier comes back. */
+		CHECK(v2_accepts(w->pay[i - 1].ts, (uint8_t)w->pay[i - 1].c, w->pay[i].ts,
+				 (uint8_t)w->pay[i].c));
+		CHECK(w->pay[i].f >= w->pay[i - 1].f + 20);
+	}
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	CHECK_EQ(count_logs("T NOWR"), 0);
+	world_end();
+}
+
+static void test_v2_frame_faults(void)
+{
+	uint32_t from;
+
+	/* alter: one frame of window 1 changes after it is hashed. */
+	world_start_v2(1, 2, 100);
+	run(103);
+	from = w->event;
+	CHECK_EQ(fault("alter 1 1"), 0);
+	run(60);
+	CHECK_EQ(altered_on_air(from, w->event), 1);
+	CHECK(find_log("T FLT kind=alter ev=apply") != NULL);
+	CHECK(strstr(find_log("T FLT kind=alter ev=apply"), " w=1 ") != NULL);
+	CHECK_EQ(fault("alter 1 2"), -EINVAL); /* N = 2: windows 0 and 1 */
+	/* alter45: every frame but the first of each 10-frame window, for 2 payloads. */
+	from = w->event;
+	CHECK_EQ(fault("alter45 0.4"), 0);
+	run(100);
+	CHECK_EQ(altered_on_air(from, w->event), 2 * 2 * 9);
+	/* Slips: early ones read as missing frames to a version 2 receiver, late ones verify. */
+	CHECK_EQ(fault("slip early 1"), 0);
+	run(40);
+	CHECK(find_log("T FLT kind=slip_early ev=apply") != NULL);
+	CHECK(strstr(find_log("T FLT kind=slip_early ev=apply"), "exp=alr:missing_frames") != NULL);
+	CHECK_EQ(fault("slip late 1"), 0);
+	run(60);
+	CHECK(find_log("T FLT kind=slip_late ev=apply") != NULL);
+	CHECK(strstr(find_log("T FLT kind=slip_late ev=apply"), "exp=ok") != NULL);
+	/* skippay: 2 payloads of frames hashed, never sent, never written. */
+	CHECK_EQ(fault("skippay 2"), 0);
+	run(60);
+	CHECK_EQ(count_logs("why=skippay"), 2);
+	CHECK(strstr(find_log("T FLT kind=skippay ev=apply"), " n=40 ") != NULL);
+	/* Positions count the 20 frames of a payload. */
+	CHECK_EQ(fault("suspend 0.1 19"), 0);
+	run(60);
+	CHECK_EQ(fault("suspend 0.1 20"), -EINVAL);
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	CHECK_EQ(count_logs("T ERR"), 0);
+	world_end();
+}
+
+static void test_v2_pa_faults(void)
+{
+	/* A stand-in BASE AD before the ABISA AD, as in the app's PA data. */
+	static const uint8_t base[] = {0x07, 0x16, 0x51, 0x18, 0x40, 0x9c, 0x00, 0x01};
+	static const char *const kinds[] = {"len+1", "len-1", "b0", "n0", "bn", "trunc", "rsv"};
+	static const enum abisa_wire_result want[] = {
+		ABISA_WIRE_MALFORMED_LENGTH,   ABISA_WIRE_MALFORMED_LENGTH,
+		ABISA_WIRE_MALFORMED_COUNTS,   ABISA_WIRE_MALFORMED_COUNTS,
+		ABISA_WIRE_MALFORMED_COUNTS,   ABISA_WIRE_MALFORMED_LENGTH,
+		ABISA_WIRE_MALFORMED_RESERVED,
+	};
+	int faulty = 0, ver = 0;
+
+	world_start_v2(1, 2, 100);
+	run(110);
+	for (unsigned int k = 0; k < 7; k++) {
+		char cmd[32];
+		uint32_t before = w->n_pay;
+
+		snprintf(cmd, sizeof(cmd), "malformed %s", kinds[k]);
+		CHECK_EQ(fault(cmd), 0);
+		run(30);
+		for (uint32_t i = before; i < w->n_pay; i++) {
+			const struct pa_write *pw = &w->pa[w->pay[i].pa];
+			uint8_t pa[300];
+			size_t off = 0, len = 0;
+			struct abisa_payload p;
+			enum abisa_wire_result r;
+
+			if (!w->pay[i].flt) {
+				continue;
+			}
+			faulty++;
+			memcpy(pa, base, sizeof(base));
+			memcpy(pa + sizeof(base), pw->ad, pw->len);
+			r = abisa_wire_find(pa, sizeof(base) + pw->len, &off, &len);
+			if (r == ABISA_WIRE_OK) {
+				r = abisa_wire_parse(pa + off, len, &p);
+			}
+			if (r != want[k]) {
+				fprintf(stderr, "v2 malformed %s gave %s\n", kinds[k],
+					abisa_wire_result_str(r));
+			}
+			CHECK_EQ(r, want[k]);
+			if (k == 4) {
+				/* B x N just over version 2's limit of 21. */
+				CHECK_EQ(pw->ad[ABISA_OFF_NUM_BIS] * pw->ad[ABISA_OFF_NUM_HASH],
+					 22);
+			}
+			if (k == 6) {
+				/* The reserved octet is set under a valid signature. */
+				CHECK_EQ(pw->ad[ABISA_OFF_V2_RESERVED], 0x01);
+				CHECK_EQ(abisa_verify_ad(&c, (const uint8_t(*)[32])pub, 1, pw->ad,
+							 pw->len),
+					 0);
+			}
+		}
+	}
+	CHECK_EQ(faulty, 7);
+	CHECK_EQ(count_logs("exp=alr:malformed"), 7);
+	/* The version fault sends a version no parser accepts: not 1, not 2. */
+	CHECK_EQ(fault("version 1"), -EINVAL);
+	CHECK_EQ(fault("version 2"), -EINVAL);
+	CHECK_EQ(fault("version 3 1"), 0);
+	run(30);
+	CHECK_EQ(fault("version 0 1"), 0);
+	run(30);
+	for (uint32_t i = 0; i < w->n_pay; i++) {
+		const struct pa_write *pw = &w->pa[w->pay[i].pa];
+		struct abisa_payload p;
+
+		if (w->pay[i].flt && abisa_wire_parse(pw->ad, pw->len, &p) ==
+					     ABISA_WIRE_UNSUPPORTED_VERSION) {
+			CHECK(pw->ad[ABISA_OFF_VERSION] == 3 || pw->ad[ABISA_OFF_VERSION] == 0);
+			CHECK_EQ(
+				abisa_verify_ad(&c, (const uint8_t (*)[32])pub, 1, pw->ad, pw->len),
+				0);
+			ver++;
+		}
+	}
+	CHECK_EQ(ver, 2);
+	CHECK_EQ(count_logs("exp=cv:unsupported"), 2);
+	/* badsig, bcid, and a replayed old payload: still version 2 ADs. */
+	CHECK_EQ(fault("badsig 1"), 0);
+	run(30);
+	CHECK_EQ(fault("bcid 1"), 0);
+	run(30);
+	CHECK_EQ(fault("replay 5"), 0);
+	run(60);
+	CHECK(find_log("flt=replay v=2") != NULL);
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay - 7 - 2 - 2 - 1);
+	/* Counters stay consecutive (mod 256) through faulty writes; the replay repeats one. */
+	world_end();
+
+	/* The reserved octet exists in version 2 only. */
+	world_start(1, 4, 100);
+	run(50);
+	CHECK_EQ(fault("malformed rsv"), -EINVAL);
+	CHECK_EQ(fault("version 2"), -EINVAL);
+	world_end();
+}
+
+static void test_v2_hash_off_on(void)
+{
+	struct abisa_payload p;
+	uint32_t before;
+
+	world_start_v2(1, 2, 100);
+	run(110);
+	before = w->n_pa;
+	abisa_tx_set_hash(&w->tx, now_us(), false);
+	run(100);
+	/* The placeholder has the size of a version 2 payload of this B and N. */
+	CHECK_EQ(w->n_pa, before + 1);
+	CHECK_EQ(w->pa[before].len, 98);
+	CHECK_EQ(abisa_wire_parse(w->pa[before].ad, w->pa[before].len, &p), ABISA_WIRE_PLACEHOLDER);
+	abisa_tx_set_hash(&w->tx, now_us(), true);
+	run(100);
+	CHECK(w->n_pa > before + 3);
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	for (uint32_t i = 1; i < w->n_pay; i++) {
+		CHECK_EQ(w->pay[i].c, w->pay[i - 1].c + 1);
+	}
+	world_end();
+}
+
+/* "abisa proto": switching between version 2 and version 1 while streaming. */
+static void test_proto_switch(void)
+{
+	struct abisa_tx_status st;
+	struct abisa_payload p;
+	uint32_t n_v2, n_v1;
+
+	world_start_v2(1, 2, 100);
+	run(110);
+	n_v2 = w->n_pay;
+	CHECK(n_v2 >= 5);
+	CHECK_EQ(abisa_tx_set_proto(&w->tx, now_us(), ABISA_VERSION_2), 0); /* no change */
+	CHECK_EQ(count_logs("T INF kind=proto"), 0);
+	CHECK_EQ(abisa_tx_set_proto(&w->tx, now_us(), 3), -EINVAL);
+	CHECK_EQ(abisa_tx_set_proto(&w->tx, now_us(), 0), -EINVAL);
+	/* Version 1 with N = 4: the same 200ms payload, the same 98 octets. */
+	CHECK_EQ(abisa_tx_set_proto(&w->tx, now_us(), ABISA_VERSION_1), 0);
+	CHECK_EQ(count_logs("T INF kind=proto v=1 n=4"), 1);
+	run(110);
+	CHECK(w->n_pay >= n_v2 + 4);
+	abisa_tx_get_status(&w->tx, &st);
+	CHECK_EQ(st.proto, ABISA_VERSION_1);
+	CHECK_EQ(st.hashes_per_bis, 4);
+	CHECK_EQ(st.frames_per_payload, 20);
+	/* A fault's positions count frames of the version in use: no switch while one is armed. */
+	CHECK_EQ(fault("freeze 0.3"), 0);
+	CHECK_EQ(abisa_tx_set_proto(&w->tx, now_us(), ABISA_VERSION_2), -EBUSY);
+	CHECK_EQ(fault("clear"), 0);
+	run(20);
+	n_v1 = w->n_pay;
+	CHECK_EQ(abisa_tx_set_proto(&w->tx, now_us(), ABISA_VERSION_2), 0);
+	CHECK_EQ(count_logs("T INF kind=proto v=2 n=2"), 1);
+	run(110);
+	CHECK(w->n_pay >= n_v1 + 4);
+	for (uint32_t i = 0; i < w->n_pay; i++) {
+		const uint8_t want = (i < n_v2 || i >= n_v1) ? ABISA_VERSION_2 : ABISA_VERSION_1;
+
+		CHECK_EQ(pay_parse(i, &p), ABISA_WIRE_OK);
+		CHECK_EQ(p.f.version, want);
+		CHECK_EQ(p.f.hashes_per_bis, want == ABISA_VERSION_2 ? 2 : 4);
+		CHECK_EQ(w->pa[w->pay[i].pa].len, 98);
+		/* The counter carries on across switches; each payload starts after the last. */
+		if (i > 0) {
+			CHECK_EQ((uint8_t)w->pay[i].c, (uint8_t)(w->pay[i - 1].c + 1));
+			CHECK(w->pay[i].f >= w->pay[i - 1].f + 20);
+		}
+	}
+	/* The payloads being built at the 2 switches were dropped, not written. */
+	CHECK(w->pay[n_v2].f > w->pay[n_v2 - 1].f + 20);
+	CHECK(w->pay[n_v1].f > w->pay[n_v1 - 1].f + 20);
+	CHECK_EQ(check_all_payloads(), (int)w->n_pay);
+	CHECK_EQ(count_logs("T ERR"), 0);
+	world_end();
+}
+
+static void test_v2_bad_config(void)
+{
+	struct abisa_tx tx;
+	struct abisa_tx_status st;
+	struct abisa_tx_port port = {.encode = p_encode, .send = p_send, .write_pa = p_write_pa,
+				    .log = p_log};
+	struct abisa_tx_cfg cfg = {.port = &port, .crypto = &c, .num_bis = 1,
+				  .sdu_len = SDU, .sdu_interval_us = 10000, .queue_depth = 2};
+	struct abisa_crypto no_sha = c;
+
+	/* Left at 0: version 2 with N = 2, and version 1 with N = 4 for a switch. */
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), 0);
+	abisa_tx_get_status(&tx, &st);
+	CHECK_EQ(st.proto, ABISA_VERSION_2);
+	CHECK_EQ(st.hashes_per_bis, 2);
+	CHECK_EQ(st.frames_per_payload, 20);
+	cfg.proto = 3;
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), -1);
+	cfg.proto = ABISA_VERSION_2;
+	/* B x N <= 21, and N within what the builder buffers. */
+	cfg.v2_windows_per_bis = 22;
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), -1);
+	cfg.v2_windows_per_bis = ABISA_V2_BUILD_WINDOWS + 1;
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), -1);
+	cfg.v2_windows_per_bis = ABISA_V2_BUILD_WINDOWS;
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), 0);
+	abisa_tx_get_status(&tx, &st);
+	CHECK_EQ(st.frames_per_payload, 10 * ABISA_V2_BUILD_WINDOWS);
+	/* Both hashes are needed, whichever version it starts with. */
+	no_sha.sha256_8 = NULL;
+	cfg.crypto = &no_sha;
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), -1);
+	cfg.proto = ABISA_VERSION_1;
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), -1);
+	cfg.crypto = &c;
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), 0);
+	/* A version 1 N that a later switch couldn't take is found at the switch. */
+	cfg.proto = ABISA_VERSION_2;
+	cfg.v2_windows_per_bis = 2;
+	cfg.hashes_per_bis = 44;
+	CHECK_EQ(abisa_tx_init(&tx, &cfg), 0);
+	CHECK_EQ(abisa_tx_set_proto(&tx, 0, ABISA_VERSION_1), -EINVAL);
+	abisa_tx_get_status(&tx, &st);
+	CHECK_EQ(st.proto, ABISA_VERSION_2);
+}
+
 static void test_bad_config(void)
 {
 	struct abisa_tx tx;
 	struct abisa_tx_port port = {.encode = p_encode, .send = p_send, .write_pa = p_write_pa,
 				    .log = p_log};
-	struct abisa_tx_cfg cfg = {.port = &port, .crypto = &c, .num_bis = 1, .hashes_per_bis = 4,
+	struct abisa_tx_cfg cfg = {.port = &port, .crypto = &c, .num_bis = 1,
+				  .proto = ABISA_VERSION_1, .hashes_per_bis = 4,
 				  .sdu_len = SDU, .sdu_interval_us = 10000, .queue_depth = 2};
 
 	CHECK_EQ(abisa_tx_init(&tx, &cfg), 0);
@@ -1524,15 +2010,15 @@ static void test_parse(void)
 
 		CHECK_EQ(abisa_tx_fault_parse(1, u1, &r, err, sizeof(err)), 0);
 		CHECK_EQ(r.kind, ABISA_TXF_REPLAY);
-		CHECK_EQ(abisa_tx_fault_check(&r, 1, 4), 0);
+		CHECK_EQ(abisa_tx_fault_check(&r, ABISA_VERSION_1, 1, 4), 0);
 		CHECK_EQ(r.age, 10); /* defaults */
 		CHECK_EQ(r.count, 1);
 		CHECK_EQ(abisa_tx_fault_parse(3, u2, &r, err, sizeof(err)), 0);
 		CHECK_EQ(r.age, 20);
 		CHECK_EQ(r.count, 15);
-		CHECK_EQ(abisa_tx_fault_check(&r, 1, 4), 0);
+		CHECK_EQ(abisa_tx_fault_check(&r, ABISA_VERSION_1, 1, 4), 0);
 		CHECK_EQ(abisa_tx_fault_parse(3, u9, &r, err, sizeof(err)), 0); /* both maxima */
-		CHECK_EQ(abisa_tx_fault_check(&r, 1, 4), 0);
+		CHECK_EQ(abisa_tx_fault_check(&r, ABISA_VERSION_1, 1, 4), 0);
 		CHECK(abisa_tx_fault_parse(2, u3, &r, err, sizeof(err)) < 0);
 		CHECK(strstr(err, "age") != NULL);
 		CHECK(abisa_tx_fault_parse(3, u4, &r, err, sizeof(err)) < 0);
@@ -1544,15 +2030,15 @@ static void test_parse(void)
 		/* The checks behind abisa_tx_fault(), for callers that skip the parser. */
 		q.age = 31;
 		q.count = 25;
-		CHECK_EQ(abisa_tx_fault_check(&q, 1, 4), 0);
+		CHECK_EQ(abisa_tx_fault_check(&q, ABISA_VERSION_1, 1, 4), 0);
 		q.count = 26;
-		CHECK_EQ(abisa_tx_fault_check(&q, 1, 4), -EINVAL);
+		CHECK_EQ(abisa_tx_fault_check(&q, ABISA_VERSION_1, 1, 4), -EINVAL);
 		q.age = 32;
 		q.count = 1;
-		CHECK_EQ(abisa_tx_fault_check(&q, 1, 4), -EINVAL);
+		CHECK_EQ(abisa_tx_fault_check(&q, ABISA_VERSION_1, 1, 4), -EINVAL);
 		q.age = 5;
 		q.count = 6;
-		CHECK_EQ(abisa_tx_fault_check(&q, 1, 4), -EINVAL);
+		CHECK_EQ(abisa_tx_fault_check(&q, ABISA_VERSION_1, 1, 4), -EINVAL);
 	}
 }
 
@@ -1922,6 +2408,15 @@ int main(void)
 	RUN(test_monitor_ignores_bad_anchors);
 	RUN(test_start_hash_off);
 	RUN(test_bad_config);
+	RUN(test_v2_clean_stream);
+	RUN(test_v2_shapes);
+	RUN(test_v2_counter_wrap);
+	RUN(test_v2_suspend);
+	RUN(test_v2_frame_faults);
+	RUN(test_v2_pa_faults);
+	RUN(test_v2_hash_off_on);
+	RUN(test_proto_switch);
+	RUN(test_v2_bad_config);
 	RUN(test_uninitialized_guards);
 	RUN(test_resume);
 	RUN(test_resume_record);

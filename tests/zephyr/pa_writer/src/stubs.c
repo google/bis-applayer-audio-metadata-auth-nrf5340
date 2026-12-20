@@ -42,12 +42,22 @@ void pa_writer_stubs_reset(void)
 }
 
 static int fake_cmac4(void *ctx, const struct abisa_buf *parts, size_t n_parts,
-		      uint8_t out[ABISA_HASH_LEN])
+		      uint8_t out[ABISA_V1_HASH_LEN])
 {
 	ARG_UNUSED(ctx);
 	ARG_UNUSED(parts);
 	ARG_UNUSED(n_parts);
-	memset(out, 0xab, ABISA_HASH_LEN);
+	memset(out, 0xab, ABISA_V1_HASH_LEN);
+	return 0;
+}
+
+static int fake_sha256_8(void *ctx, const struct abisa_buf *parts, size_t n_parts,
+			 uint8_t out[ABISA_V2_HASH_LEN])
+{
+	ARG_UNUSED(ctx);
+	ARG_UNUSED(parts);
+	ARG_UNUSED(n_parts);
+	memset(out, 0xef, ABISA_V2_HASH_LEN);
 	return 0;
 }
 
@@ -79,6 +89,7 @@ int abisa_common_crypto_init(struct abisa_psa *psa, struct abisa_crypto *ops, bo
 		return -10;
 	}
 	ops->cmac4 = fake_cmac4;
+	ops->sha256_8 = IS_ENABLED(CONFIG_TEST_PA_WRITER_NO_SHA) ? NULL : fake_sha256_8;
 	ops->ed25519_verify = fake_verify;
 	ops->ed25519_sign = sign ? fake_sign : NULL;
 	return 0;

@@ -31,11 +31,15 @@ struct asst_pipe_stubs {
 	bool last_fully_verified;
 	bool last_tampered;
 
+	int credit_calls;     /* asst_gate_credit(): the version 2 coverage credit */
+	uint8_t last_credit;
+	uint8_t min_credit;   /* 0xff before any */
+
 	int alert_calls;
 	int tick_calls;
 	int stat_calls;
 	int trc_calls;
-	char last_stat_line[256];
+	char last_stat_line[352];
 
 	bool led_on[4];
 	int led_pulses[4];
@@ -47,6 +51,7 @@ extern struct asst_pipe_stubs g_rx_stubs;
 extern struct abisa_crypto g_rx_test_crypto;
 extern struct k_sem g_rx_payload_sem;
 extern struct k_sem g_rx_alert_sem;
+extern struct k_sem g_rx_credit_out_sem; /* given when the credit reaches 0 */
 extern struct k_sem g_rx_tick_sem;
 extern struct k_sem g_rx_paused_sem;
 extern struct k_sem g_rx_resume_sem;

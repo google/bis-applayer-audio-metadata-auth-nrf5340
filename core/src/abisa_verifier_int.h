@@ -14,7 +14,8 @@
  * limitations under the License.
  *
  * Internal interface between the verifier's intake (abisa_verifier.c) and its
- * placement and judgement (abisa_track.c).
+ * placement and judgement (abisa_track.c for version 1, abisa_track2.c for
+ * version 2).
  */
 #ifndef ABISA_VERIFIER_INT_H
 #define ABISA_VERIFIER_INT_H
@@ -76,9 +77,12 @@ bool abisa_v_slot_all_valid(const struct abisa_verifier *v, int64_t s);
 int abisa_v_win_obs(const struct abisa_verifier *v, uint8_t bis, int64_t s, const uint8_t *hash);
 int abisa_v_win_empty(const struct abisa_verifier *v, uint8_t bis, int64_t s); /* empty slots */
 bool abisa_v_win_hash(const struct abisa_verifier *v, uint8_t bis, int64_t s,
-		     uint8_t out[ABISA_HASH_LEN]); /* the received window's hash, if all VALID */
+		     uint8_t out[ABISA_V1_HASH_LEN]); /* the received window's hash, if all VALID */
 bool abisa_v_pa_observed(const struct abisa_verifier *v, int64_t a, int64_t b, int max_missed);
 int64_t abisa_v_min_last(const struct abisa_verifier *v);
+uint8_t abisa_v_slot_st(const struct abisa_verifier *v, uint8_t bis, int64_t s);
+struct abisa_slot_entry *abisa_v_slot(struct abisa_verifier *v, int64_t s);
+const uint8_t *abisa_v_raw(const struct abisa_verifier *v, uint8_t bis, int64_t s, uint16_t *len);
 
 /* abisa_track.c */
 void abisa_track_new(struct abisa_verifier *v, const struct abisa_payload *p, int64_t ctr,
@@ -88,5 +92,18 @@ void abisa_track_deadlines(struct abisa_verifier *v, int64_t now_us);
 void abisa_track_segment_break(struct abisa_verifier *v, int64_t now_us);
 void abisa_track_finalize_all(struct abisa_verifier *v, int64_t now_us);
 void abisa_track_clear(struct abisa_verifier *v);
+
+/* abisa_track2.c: version 2 placement, judgement and coverage credit */
+void abisa_track2_new(struct abisa_verifier *v, const struct abisa_payload *p, int64_t run,
+		     int64_t t_slot, uint8_t missed_pa, int64_t now_us);
+void abisa_track2_frames(struct abisa_verifier *v, int64_t now_us);
+void abisa_track2_deadlines(struct abisa_verifier *v, int64_t now_us);
+void abisa_track2_segment_break(struct abisa_verifier *v, int64_t now_us);
+void abisa_track2_finalize_all(struct abisa_verifier *v, int64_t now_us);
+void abisa_track2_clear(struct abisa_verifier *v);
+/* A new run of slot numbers starts at first_slot; call it before v->seg_first moves. */
+void abisa_track2_new_segment(struct abisa_verifier *v, int64_t first_slot, int64_t now_us);
+/* Turn the coverage credit on (the stream carries version 2) or off. */
+void abisa_track2_activate(struct abisa_verifier *v, bool on, int64_t now_us);
 
 #endif /* ABISA_VERIFIER_INT_H */

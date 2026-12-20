@@ -145,7 +145,7 @@ ZTEST(asst_pipe_tests, test_stream_verify_and_tamper_alert)
 	};
 	struct abisa_builder b;
 	struct abisa_builder_cfg bcfg = {
-		.broadcast_id = TEST_BID,
+		.version = ABISA_VERSION_1, .broadcast_id = TEST_BID,
 		.num_bis = 1u,
 		.hashes_per_bis = 4u,
 	};
@@ -186,6 +186,99 @@ ZTEST(asst_pipe_tests, test_stream_verify_and_tamper_alert)
 	zassert_equal(k_sem_take(&g_rx_alert_sem, K_MSEC(800)), 0);
 	zassert_true(g_rx_stubs.alert_calls >= 1);
 	zassert_true(g_rx_stubs.led_on[3]);
+}
+
+/* One event without a usable frame (lost), as the controller reports it. */
+static void push_lost(uint16_t seq)
+{
+	static const uint8_t none[TEST_SDU_LEN];
+	struct bt_iso_recv_info info = {
+		.ts = (uint32_t)(seq * 10000u),
+		.seq_num = seq,
+		.flags = BT_ISO_FLAGS_TS, /* not BT_ISO_FLAGS_VALID */
+	};
+
+	asst_pipe_sdu(0u, &info, none, 0u);
+	k_msleep(10);
+}
+
+/*
+ * A version 2 stream: its payloads (2 windows of 10 frames) verify and hand
+ * the coverage credit to the gate; then 1 s and more of lost frames runs the
+ * credit down to 0, which reaches the gate without any tamper alert.
+ */
+ZTEST(asst_pipe_tests, test_version2_stream_and_coverage_credit)
+{
+	if (IS_ENABLED(CONFIG_TEST_ASST_PIPE_NO_KEYS)) {
+		ztest_test_skip();
+	}
+
+	struct abisa_stream s = {
+		.broadcast_id = TEST_BID,
+		.num_bis = 1u,
+		.base_bis_count = 1u,
+		.sdu_interval_us = 10000u,
+		.pa_interval_us = 100000u,
+	};
+	struct abisa_builder b;
+	struct abisa_builder_cfg bcfg = {
+		.version = ABISA_VERSION_2,
+		.broadcast_id = TEST_BID,
+		.num_bis = 1u,
+		.hashes_per_bis = 2u,
+	};
+	static uint8_t f[4][20][TEST_SDU_LEN];
+	static uint8_t ad[4][ABISA_MAX_AD_SIZE];
+	size_t n[4];
+
+	zassert_equal(abisa_builder_init(&b, &bcfg, &g_rx_test_crypto, 250u), 0);
+	abisa_builder_set_clock(&b, 500u);
+	for (uint32_t i = 0; i < 4u; i++) {
+		n[i] = build_one_payload(&b, 20u * i, 0u, f[i], ad[i]);
+		zassert_equal(n[i], 98u);
+		zassert_equal(ad[i][ABISA_OFF_VERSION], ABISA_VERSION_2);
+		zassert_equal(ad[i][ABISA_OFF_COUNTER], (uint8_t)(250u + i));
+	}
+
+	asst_pipe_stream_start(&s);
+	k_msleep(80);
+	for (uint16_t i = 0; i < 4u; i++) {
+		push_frames((uint16_t)(20u * i), f[i]);
+		asst_pipe_pa(ad[i], (uint16_t)n[i]);
+	}
+	zassert_equal(k_sem_take(&g_rx_payload_sem, K_MSEC(800)), 0);
+	k_msleep(150);
+	zassert_true(g_rx_stubs.payload_calls >= 2);
+	zassert_true(g_rx_stubs.last_fully_verified);
+	zassert_false(g_rx_stubs.last_tampered);
+	zassert_equal(g_rx_stubs.alert_calls, 0);
+	/* Each version 2 payload brought its credit, before its verdict. */
+	zassert_true(g_rx_stubs.credit_calls >= g_rx_stubs.payload_calls);
+	zassert_equal(g_rx_stubs.last_credit, 10u);
+	zassert_equal(g_rx_stubs.min_credit, 10u);
+
+	struct status_acc acc = {0};
+
+	asst_pipe_status(collect_line, &acc);
+	zassert_not_null(
+		strstr(acc.buf, "payload version 2 (accepts 1 and 2); coverage credit 10/10"));
+
+	/* Frames lost from here on: each 100ms of them costs 1, about 0.6 s after it played. */
+	for (uint16_t seq = 80u; seq < 80u + 190u && g_rx_stubs.min_credit != 0u; seq++) {
+		push_lost(seq);
+	}
+	zassert_equal(k_sem_take(&g_rx_credit_out_sem, K_MSEC(500)), 0);
+	zassert_equal(g_rx_stubs.min_credit, 0u);
+	zassert_equal(g_rx_stubs.alert_calls, 0, "lost frames are never a tamper alert");
+
+	acc.off = 0;
+	acc.buf[0] = '\0';
+	asst_pipe_status(collect_line, &acc);
+	zassert_not_null(strstr(acc.buf, "coverage credit 0/10, lowest 0, ran out 1 times"));
+
+	asst_pipe_emit_stat();
+	k_msleep(80);
+	zassert_not_null(strstr(g_rx_stubs.last_stat_line, "cr=0 crmin=0 crout=1"));
 }
 
 ZTEST(asst_pipe_tests, test_queue_overflow_stop_purge_and_status)
@@ -239,7 +332,7 @@ ZTEST(asst_pipe_tests, test_rapid_restart_purges_queues_stat_and_trace)
 	};
 	struct abisa_builder b;
 	struct abisa_builder_cfg bcfg = {
-		.broadcast_id = TEST_BID,
+		.version = ABISA_VERSION_1, .broadcast_id = TEST_BID,
 		.num_bis = 1u,
 		.hashes_per_bis = 4u,
 	};
@@ -312,7 +405,7 @@ ZTEST(asst_pipe_tests, test_new_stream_first_events_not_dropped_behind_stale_gen
 	};
 	struct abisa_builder b;
 	struct abisa_builder_cfg bcfg = {
-		.broadcast_id = TEST_BID,
+		.version = ABISA_VERSION_1, .broadcast_id = TEST_BID,
 		.num_bis = 1u,
 		.hashes_per_bis = 4u,
 	};

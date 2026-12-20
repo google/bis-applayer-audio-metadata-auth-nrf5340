@@ -1210,6 +1210,13 @@ void asst_gate_payload(bool fully_verified, bool tampered)
 	k_mutex_unlock(&gate_lock);
 }
 
+void asst_gate_credit(uint8_t credit)
+{
+	k_mutex_lock(&gate_lock, K_FOREVER);
+	abisa_gate_credit(&gate, credit, gate_now());
+	k_mutex_unlock(&gate_lock);
+}
+
 void asst_gate_alert(void)
 {
 	k_mutex_lock(&gate_lock, K_FOREVER);
@@ -1436,6 +1443,10 @@ void asst_gate_payload(bool fully_verified, bool tampered)
 {
 	ARG_UNUSED(fully_verified);
 	ARG_UNUSED(tampered);
+}
+void asst_gate_credit(uint8_t credit)
+{
+	ARG_UNUSED(credit);
 }
 void asst_gate_alert(void)
 {

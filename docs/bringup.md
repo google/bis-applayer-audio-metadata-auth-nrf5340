@@ -55,12 +55,13 @@ nrfutil sdk-manager toolchain launch --ncs-version v2.9.0 --install-dir "${NCS_D
 
 - [ ] Banner shows app, build, and test-key state.
 
-- [ ] Boot KATs pass: 0-key CMAC vector, RFC 8032 test 2 (+ and −), `xcheck` payload vector, and
-  (TX only) byte-identical re-sign.
+- [ ] Boot KATs pass: 0-key CMAC vector, v2 salted SHA-256 Vec 1/Vec 2 + byte-order guard, RFC 8032
+  test 2 (+ and −), v1 + v2 `xcheck` payload vectors (`payload=ok`, `payload_v2=ok`), and (TX only)
+  byte-identical re-sign.
 
-- [ ] Note CC312 CMAC/verify/sign times (budget: 5 ops/s; `apps/common/src/abisa_common.c` asserts
-  the CC3XX PSA drivers at compile time, so switching to software Oberon also requires relaxing
-  those `BUILD_ASSERT`s). On nRF5340 NCS v2.9.0, CC312 reports bad signatures as
+- [ ] Note CC312 CMAC/SHA-256/verify/sign times (budget: 5 ops/s; `apps/common/src/abisa_common.c`
+  asserts the CC3XX PSA drivers at compile time, so switching to software Oberon also requires
+  relaxing those `BUILD_ASSERT`s). On nRF5340 NCS v2.9.0, CC312 reports bad signatures as
   `PSA_ERROR_HARDWARE_FAILURE` (`st=-147`). The backend checks RFC 8032 test 2 to tell it from a
   real fault, so expect `st=-147`.
 
@@ -70,9 +71,10 @@ nrfutil sdk-manager toolchain launch --ncs-version v2.9.0 --install-dir "${NCS_D
 ## 2. Broadcaster alone
 
 - [ ] `T INF kind=start`, `kind=streaming`, Broadcast ID, BASE; `abisa status` shows `"abisa TX"`,
-  `B=1`, `N=4`, `q=2`, and PA length `136` octets (38-octet BASE + 98-octet ABISA AD — well within
-  the 218-octet unchained `AUX_SYNC_IND` limit with 35-octet BIGInfo ACAD and the 251-octet
-  `CONFIG_BT_CTLR_ADV_DATA_LEN_MAX` buffer cap; 219–251 octets would need an untested `AUX_CHAIN_IND`).
+  `B=1`, `N=2` (`v2`, or `N=4` after `abisa proto 1`), `q=2`, and PA length `136` octets (38-octet
+  BASE + 98-octet ABISA AD — well within the 218-octet unchained `AUX_SYNC_IND` limit with 35-octet
+  BIGInfo ACAD and the 251-octet `CONFIG_BT_CTLR_ADV_DATA_LEN_MAX` buffer cap; 219–251 octets would
+  need an untested `AUX_CHAIN_IND`).
 
 - [ ] 1 `T PAY` every `200ms` with `lag=8000`, consecutive counters, no `T NOWR`; 10 s `T STAT`
   shows `null=0`, `ovf=0`, `err=0`.
@@ -89,11 +91,12 @@ nrfutil sdk-manager toolchain launch --ncs-version v2.9.0 --install-dir "${NCS_D
 ## 3. Assistant alone, on our broadcaster
 
 - [ ] `A SYNC pa=creating`, `pa=synced`, `big=synced bis=1`, `A INF kind=locked`, then `A PAY`
-  every `200ms` with `res=OOOO` and `first_ok` ≤ `2000ms` (`A3`).
+  every `200ms` with `res=OO ... v=2 cr=10` (or `res=OOOO` after `abisa proto 1`) and `first_ok` ≤
+  `2000ms` (`A3`).
 
-- [ ] 10 s `A STAT` shows `qdrop=0/0`, `tam=0`, `alr=0`; max verifier time in `abisa status` stays
-  well under `320ms` (no `A INF kind=slow`); Assistant stack is 8 KB and `abisa_verifier` uses about
-  52 KB static.
+- [ ] 10 s `A STAT` shows `qdrop=0/0`, `tam=0`, `alr=0`, `cr=10 crmin=10 crout=0`; max verifier
+  time in `abisa status` stays well under `320ms` (no `A INF kind=slow`); Assistant stack is 12 KB
+  and `abisa_verifier` uses about 79 KB static (v1 + v2).
 
 - [ ] Restart TX while Assistant runs: Assistant re-syncs within seconds. Shield antenna for about
   1 s: BIG survives (4 s timeout) with no `big=lost` or epoch break.
@@ -115,12 +118,15 @@ nrfutil sdk-manager toolchain launch --ncs-version v2.9.0 --install-dir "${NCS_D
 
 ## 4. Faults, 1 each (`abisa fault …` on TX)
 
-- **Must alert within `600ms` (`1000ms` for `freeze`), then recover to `res=OOOO` in about 1 s:**
-  `alter`, `alter45 1`, `extra 3`, `skip 5`, `skippay 1`, `freeze 3`, `replay`, `badsig`, `bcid`,
-  `malformed len+1`, `malformed trunc`.
+- **Must alert within `600ms` (`1000ms` for `freeze`), then recover to `res=OO` (`res=OOOO` in v1)
+  in about 1 s:** `alter`, `alter45 1`, `extra 3`, `skip 5`, `skippay 1`, `freeze 3`, `replay`,
+  `badsig`, `bcid`, `malformed len+1`, `malformed trunc`, `malformed rsv` (v2 only), and (in v2)
+  `slip early 2`.
 
-- **Must raise 0 alerts:** `version 2 3`, `suspend 1`, `slip late 2`, `slip early 2`,
-  `slip pair late 300`, `abisa hash off` → `on`, `abisa lag off`.
+- **Must raise 0 alerts:** `version 3 3`, `suspend 1`, `slip late 2`, `slip pair late 300`,
+  `abisa hash off` → `on`, `abisa lag off`, `abisa proto 1` → `abisa proto 2`, and (in v1 only)
+  `slip early 2`. In v2, `abisa hash off` and SDC-reported `suspend` > 1 s trigger a coverage-credit
+  gate deauthentication (`why=credit`) with 0 alerts.
 
 ## 5. BASS earbud gate
 

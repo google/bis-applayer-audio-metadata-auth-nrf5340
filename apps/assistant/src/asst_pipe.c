@@ -33,6 +33,18 @@
 #define PA_MAX 512
 #define TICK_MS 50
 
+/* The payload versions this build's verifier takes (CONFIG_ABISA_ASST_ACCEPT_*). */
+#if defined(CONFIG_ABISA_ASST_ACCEPT_V2)
+#define ACCEPT_VERSIONS ABISA_ACCEPT_V2
+#define ACCEPT_STR "2"
+#elif defined(CONFIG_ABISA_ASST_ACCEPT_V1)
+#define ACCEPT_VERSIONS ABISA_ACCEPT_V1
+#define ACCEPT_STR "1"
+#else
+#define ACCEPT_VERSIONS (ABISA_ACCEPT_V1 | ABISA_ACCEPT_V2)
+#define ACCEPT_STR "1 and 2"
+#endif
+
 struct sdu_ev {
 	int64_t t_us;
 	uint32_t gen;
@@ -88,6 +100,7 @@ static struct abisa_counts snap_counts;
 static uint32_t snap_call_max_us[4];
 static uint32_t snap_payload_events;
 static bool snap_running;
+static uint8_t snap_version; /* of the payloads accepted last, 0 before any */
 
 /* Join timing (acceptance A3) and the periodic STAT line. */
 static int64_t stream_start_us;
@@ -177,6 +190,7 @@ static void update_status_snapshot(void)
 	memcpy(snap_call_max_us, call_max_us, sizeof(snap_call_max_us));
 	snap_payload_events = n_payload_events;
 	snap_running = running;
+	snap_version = ver.stream_version;
 	k_mutex_unlock(&ctl_lock);
 }
 
@@ -332,6 +346,10 @@ static void on_event(void *user, const struct abisa_event *ev)
 			last_ok_us = ev->time_us;
 			abisa_led_pulse(1, 60);
 		}
+		if (ev->version == ABISA_VERSION_2) {
+			/* Before the verdict: no payload re-authenticates with the credit at 0. */
+			asst_gate_credit(ev->credit);
+		}
 		asst_gate_payload(all_ok, any_tamper);
 		break;
 	}
@@ -341,6 +359,13 @@ static void on_event(void *user, const struct abisa_event *ev)
 		asst_gate_alert();
 		break;
 	case ABISA_EV_INFO:
+		if (ev->info == ABISA_INFO_CREDIT) {
+			/* 1 s of audio without a verified hash: at 0 the gate mutes the buds. */
+			asst_gate_credit((uint8_t)ev->value);
+		} else if (ev->info == ABISA_INFO_VERSION) {
+			/* The credit runs with version 2 payloads only: full again otherwise. */
+			asst_gate_credit(abisa_verifier_credit(&ver));
+		}
 		break;
 	}
 }
@@ -363,11 +388,11 @@ static void leds_tick(int64_t t)
 
 static void stat_line(void)
 {
-	char line[ABISA_RXLOG_MAX];
+	char line[ABISA_RXLOG_STAT_MAX];
 
 	abisa_rxlog_stat(line, sizeof(line), abisa_verifier_counts(&ver));
-	abisa_log('A', "STAT", "%s qdrop=%ld/%ld", line, (long)atomic_get(&dropped_sdu),
-		 (long)atomic_get(&dropped_pa));
+	abisa_log_long('A', "STAT", "%s qdrop=%ld/%ld", line, (long)atomic_get(&dropped_sdu),
+		       (long)atomic_get(&dropped_pa));
 }
 
 static void apply_controls(void)
@@ -483,6 +508,7 @@ static void asst_thread(void *a, void *b, void *c)
 	struct abisa_verifier_cfg cfg = {
 		.crypto = &crypto,
 		.on_event = on_event,
+		.versions = ACCEPT_VERSIONS,
 	};
 	size_t n_keys;
 	bool ok = abisa_common_crypto_init(&psa, &crypto, false) == 0;
@@ -576,7 +602,8 @@ static void asst_thread(void *a, void *b, void *c)
 	}
 }
 
-K_THREAD_STACK_DEFINE(asst_stack, 8192);
+/* The version 2 tracker and one SHA-256 call at a time run on it, besides the trellis. */
+K_THREAD_STACK_DEFINE(asst_stack, 12288);
 static struct k_thread asst_thread_data;
 
 void asst_pipe_start(void)
@@ -593,6 +620,7 @@ void asst_pipe_status(void (*print)(void *ctx, const char *fmt, ...), void *ctx)
 	uint32_t max_us[CALL_KINDS];
 	uint32_t payload_events;
 	uint16_t sdu_pm, pa_pm;
+	uint8_t version;
 	bool is_running;
 
 	k_mutex_lock(&ctl_lock, K_FOREVER);
@@ -600,6 +628,7 @@ void asst_pipe_status(void (*print)(void *ctx, const char *fmt, ...), void *ctx)
 	memcpy(max_us, snap_call_max_us, sizeof(max_us));
 	payload_events = snap_payload_events;
 	is_running = snap_running;
+	version = snap_version;
 	sdu_pm = drop_sdu_pm;
 	pa_pm = drop_pa_pm;
 	k_mutex_unlock(&ctl_lock);
@@ -607,6 +636,11 @@ void asst_pipe_status(void (*print)(void *ctx, const char *fmt, ...), void *ctx)
 	print(ctx, "verifier: %s, crypto %s, payload events %u, hash log %s",
 	      is_running ? "running" : "stopped", asst_pipe_crypto_ok() ? "ok" : "FAILED",
 	      payload_events, asst_pipe_log_hashes() ? "on" : "off");
+	print(ctx, "payload version %u (accepts %s); coverage credit %u/%u, lowest %u, ran out %u "
+		   "times; 100ms windows verified %u, frames unverified %u",
+	      (unsigned int)version, ACCEPT_STR, (unsigned int)c.credit,
+	      (unsigned int)ABISA_V2_CREDIT_MAX,
+	      (unsigned int)c.credit_min, c.credit_out, c.windows_ok, c.frames_unverified);
 	print(ctx, "hashes: ok %u, tamper %u, can't verify %u (loss %u slip %u gap %u noframes %u "
 		   "ambiguous %u unresolved %u unplaced %u)",
 	      c.hashes_ok, c.hashes_tamper, c.hashes_cant, c.by_result[ABISA_H_LOSS],

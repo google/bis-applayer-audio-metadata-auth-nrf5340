@@ -24,7 +24,8 @@
 #include "abisa/abisa_wire.h"
 #include "abisa_tx_int.h"
 
-#define FPP(tx)       (ABISA_FRAMES_PER_WINDOW * (uint32_t)(tx)->cfg.hashes_per_bis)
+#define FPP(tx)       ((uint32_t)(tx)->fpp) /* frames per payload, TX side */
+#define FPW(tx)       ((uint32_t)abisa_frames_per_window((tx)->proto))
 #define INTERVAL(tx)  ((int64_t)(tx)->cfg.sdu_interval_us)
 #define STAT_US       10000000
 #define FRAME_RESERVE 4u /* ring entries kept free for markers */
@@ -78,6 +79,18 @@ static void ABISA_TX_PRINTF(3, 4) log_w(struct abisa_tx *tx, int64_t now, const 
 static unsigned long ul(uint32_t v)
 {
 	return (unsigned long)v;
+}
+
+/* A counter as sent: all 16 bits in version 1, the low 8 in version 2. */
+static uint16_t air(uint8_t version, uint16_t counter)
+{
+	return version == ABISA_VERSION_2 ? (uint16_t)(counter & 0xFFu) : counter;
+}
+
+/* A TX-side counter as the payloads being built will send it. */
+static unsigned int cair(const struct abisa_tx *tx, uint16_t counter)
+{
+	return air(tx->proto, counter);
 }
 
 /* "12" or "12-15" */
@@ -290,7 +303,7 @@ static bool txf_needs_payloads(enum abisa_tx_fault_kind k)
 
 static uint32_t mid_pos(const struct abisa_tx *tx)
 {
-	return ABISA_FRAMES_PER_WINDOW * (uint32_t)(tx->cfg.hashes_per_bis / 2u);
+	return FPW(tx) * (uint32_t)(tx->n / 2u);
 }
 
 /* Hash k frames without sending them (skip, early slips). */
@@ -355,11 +368,10 @@ static int txf_before(struct abisa_tx *tx, int64_t now)
 	switch (f->kind) {
 	case ABISA_TXF_ALTER:
 		if (tx->hash_on && tx->pos == 0 && f->target < 0 && f->left > 0) {
-			uint32_t w = f->req.window >= 0 ? (uint32_t)f->req.window
-							: f->rot % tx->cfg.hashes_per_bis;
+			uint32_t w = f->req.window >= 0 ? (uint32_t)f->req.window : f->rot % tx->n;
 
 			f->active = true;
-			f->target = (int32_t)(ABISA_FRAMES_PER_WINDOW * w + ALTER_FRAME);
+			f->target = (int32_t)(FPW(tx) * w + ALTER_FRAME);
 			f->c0 = tx->pay_ctr;
 		}
 		return SLOT_GO_ON;
@@ -374,10 +386,11 @@ static int txf_before(struct abisa_tx *tx, int64_t now)
 			f->f0 = tx->next_ordinal;
 			f->f1 = tx->next_ordinal;
 			log_l(tx, now, "T FLT kind=alter45 ev=apply c=%u f=%lu np=%lu exp=alr:altered",
-			      (unsigned int)f->c0, ul(f->f0), ul(f->left));
+			      cair(tx, f->c0), ul(f->f0), ul(f->left));
 		} else if ((uint16_t)(tx->pay_ctr - f->c0) >= f->left) {
 			log_l(tx, now, "T FLT kind=alter45 ev=end c=%s f=%s exp=alr:altered",
-			      range(cr, sizeof(cr), f->c0, (uint16_t)(f->c0 + f->left - 1u)),
+			      range(cr, sizeof(cr), cair(tx, f->c0),
+				    cair(tx, (uint16_t)(f->c0 + f->left - 1u))),
 			      range(fr, sizeof(fr), f->f0, f->f1));
 			txf_done(tx);
 		}
@@ -405,7 +418,7 @@ static int txf_before(struct abisa_tx *tx, int64_t now)
 		f->f1 = ord;
 		if (--f->left == 0u) {
 			log_l(tx, now, "T FLT kind=extra ev=apply c=%u f=%s n=%lu at=%s exp=alr:extra_frames",
-			      (unsigned int)f->c0, range(fr, sizeof(fr), f->f0, f->f1), ul(f->req.n),
+			      cair(tx, f->c0), range(fr, sizeof(fr), f->f0, f->f1), ul(f->req.n),
 			      f->req.mid ? "mid" : "start");
 			txf_done(tx);
 		}
@@ -423,7 +436,8 @@ static int txf_before(struct abisa_tx *tx, int64_t now)
 		c1 = (uint16_t)(c0 + (f->req.n - 1u) / fpp);
 		skip_frames(tx, now, f->req.n, &f0, &f1);
 		log_l(tx, now, "T FLT kind=skip ev=apply c=%s f=%s n=%lu exp=alr:missing_frames",
-		      range(cr, sizeof(cr), c0, c1), range(fr, sizeof(fr), f0, f1), ul(f->req.n));
+		      range(cr, sizeof(cr), cair(tx, c0), cair(tx, c1)),
+		      range(fr, sizeof(fr), f0, f1), ul(f->req.n));
 		txf_done(tx);
 		return SLOT_GO_ON;
 	}
@@ -456,7 +470,7 @@ static int txf_before(struct abisa_tx *tx, int64_t now)
 		tx->st_hashed += count;
 		advance_pos(tx, count);
 		log_l(tx, now, "T FLT kind=skippay ev=apply c=%s f=%s n=%lu exp=alr:missing_frames",
-		      range(cr, sizeof(cr), c0, (uint16_t)(c0 + f->req.n - 1u)),
+		      range(cr, sizeof(cr), cair(tx, c0), cair(tx, (uint16_t)(c0 + f->req.n - 1u))),
 		      range(fr, sizeof(fr), f0, f0 + count - 1u), ul(count));
 		txf_done(tx);
 		return SLOT_GO_ON;
@@ -484,7 +498,7 @@ static int txf_before(struct abisa_tx *tx, int64_t now)
 		log_l(tx, now,
 		      "T FLT kind=suspend ev=apply f=%lu ms=%lu drop=%lu c=%u exp=cv:gap",
 		      ul(tx->next_ordinal > 0u ? tx->next_ordinal - 1u : 0u), ul(f->req.ms),
-		      ul(dropped), (unsigned int)tx->pay_ctr);
+		      ul(dropped), cair(tx, tx->pay_ctr));
 		return SLOT_EMPTY;
 	}
 
@@ -493,6 +507,7 @@ static int txf_before(struct abisa_tx *tx, int64_t now)
 	case ABISA_TXF_SLIP_PAIR: {
 		bool early = f->kind == ABISA_TXF_SLIP_EARLY ||
 			     (f->kind == ABISA_TXF_SLIP_PAIR && f->req.early);
+		uint16_t c0 = tx->pay_ctr, c1;
 		uint32_t f0, f1;
 
 		if (tx->holding || !slip_due(tx, now)) {
@@ -510,10 +525,19 @@ static int txf_before(struct abisa_tx *tx, int64_t now)
 			return SLOT_EMPTY;
 		}
 		skip_frames(tx, now, f->req.n, &f0, &f1);
+		/* The payload that holds the last of them: the one before, if it just completed. */
+		c1 = tx->pos == 0 && tx->hash_on ? (uint16_t)(tx->pay_ctr - 1u) : tx->pay_ctr;
 		tx->st_slips_inj++;
 		log_l(tx, now, "T SLIP kind=early n=%lu f=%lu src=inj", ul(f->req.n), ul(f0));
-		log_l(tx, now, "T FLT kind=%s ev=apply f=%s n=%lu exp=cv:slip",
-		      abisa_tx_fault_name(f->kind), range(fr, sizeof(fr), f0, f1), ul(f->req.n));
+		/*
+		 * Frames hashed but never sent: a version 1 receiver excuses 1 or 2
+		 * of them as a controller slip; to a version 2 receiver they are
+		 * audio taken out.
+		 */
+		log_l(tx, now, "T FLT kind=%s ev=apply f=%s n=%lu c=%s exp=%s",
+		      abisa_tx_fault_name(f->kind), range(fr, sizeof(fr), f0, f1), ul(f->req.n),
+		      range(cr, sizeof(cr), cair(tx, c0), cair(tx, c1)),
+		      tx->proto == ABISA_VERSION_2 ? "alr:missing_frames" : "cv:slip");
 		slip_finished(tx, now);
 		return SLOT_GO_ON;
 	}
@@ -534,7 +558,7 @@ static bool alter_this(const struct abisa_tx *tx)
 		return f->target >= 0 && tx->pos == (uint32_t)f->target;
 	}
 	if (f->kind == ABISA_TXF_ALTER45) {
-		return (tx->pos % ABISA_FRAMES_PER_WINDOW) != 0u;
+		return (tx->pos % FPW(tx)) != 0u;
 	}
 	return false;
 }
@@ -570,8 +594,7 @@ static int produce_one(struct abisa_tx *tx, int64_t now)
 		struct abisa_tx_txfault *f = &tx->txf;
 
 		log_l(tx, now, "T FLT kind=alter ev=apply c=%u f=%lu w=%lu exp=alr:altered",
-		      (unsigned int)tx->pay_ctr, ul(ord),
-		      ul((uint32_t)f->target / ABISA_FRAMES_PER_WINDOW));
+		      cair(tx, tx->pay_ctr), ul(ord), ul((uint32_t)f->target / FPW(tx)));
 		f->target = -1;
 		f->rot++;
 		if (--f->left == 0u) {
@@ -613,9 +636,13 @@ static void fill(struct abisa_tx *tx, int64_t now)
 		tx->st_slips_inj++;
 		log_l(tx, now, "T SLIP kind=late n=%u f=%lu src=inj", (unsigned int)tx->hold_n,
 		      ul(tx->next_ordinal));
-		log_l(tx, now, "T FLT kind=%s ev=apply f=%lu n=%u exp=cv:slip",
+		/*
+		 * Events without a frame: a version 1 window that spans them can't
+		 * verify; a version 2 window passes over them and verifies.
+		 */
+		log_l(tx, now, "T FLT kind=%s ev=apply f=%lu n=%u exp=%s",
 		      abisa_tx_fault_name(tx->txf.kind), ul(tx->next_ordinal),
-		      (unsigned int)tx->hold_n);
+		      (unsigned int)tx->hold_n, tx->proto == ABISA_VERSION_2 ? "ok" : "cv:slip");
 		slip_finished(tx, now);
 	}
 	for (int guard = 0; guard < 2 * (int)ABISA_TX_MAX_DEPTH && in_flight(tx) < tx->depth;
@@ -638,11 +665,12 @@ int abisa_tx_start(struct abisa_tx *tx, int64_t now_us)
 	}
 	tx->started = true;
 	tx->next_stat_us = now_us + STAT_US;
-	log_l(tx, now_us, "T INF kind=start bid=%06lx b=%u n=%u sdu=%u q=%u sp=%lu hash=%u lag=%u",
+	log_l(tx, now_us,
+	      "T INF kind=start bid=%06lx b=%u n=%u sdu=%u q=%u sp=%lu hash=%u lag=%u v=%u",
 	      ul(tx->cfg.broadcast_id & 0xFFFFFFu), (unsigned int)tx->cfg.num_bis,
-	      (unsigned int)tx->cfg.hashes_per_bis, (unsigned int)tx->cfg.sdu_len,
-	      (unsigned int)tx->depth, ul(tx->spacing_us / 1000u), (unsigned int)tx->hash_on,
-	      (unsigned int)tx->lag_on);
+	      (unsigned int)tx->n, (unsigned int)tx->cfg.sdu_len, (unsigned int)tx->depth,
+	      ul(tx->spacing_us / 1000u), (unsigned int)tx->hash_on, (unsigned int)tx->lag_on,
+	      (unsigned int)tx->proto);
 	fill(tx, now_us);
 	unlock(tx);
 	return 0;
@@ -782,17 +810,19 @@ static void nowrite(struct abisa_tx *tx, int64_t now, const struct abisa_unsigne
 {
 	char fr[24];
 
+	const uint16_t c = air(u->version, u->counter);
+
 	lock(tx);
 	tx->st_nowrite++;
 	if (tx->paf.kind == ABISA_TXF_FREEZE && tx->paf.active && strcmp(why, "frozen") == 0) {
 		if (!tx->paf.any) {
-			tx->paf.c0 = u->counter;
+			tx->paf.c0 = c;
 			tx->paf.any = true;
 		}
-		tx->paf.c1 = u->counter;
+		tx->paf.c1 = c;
 	}
 	unlock(tx);
-	log_w(tx, now, "T NOWR c=%u f=%s why=%s", (unsigned int)u->counter,
+	log_w(tx, now, "T NOWR c=%u f=%s why=%s", (unsigned int)c,
 	      range(fr, sizeof(fr), u->first_frame, u->newest_frame), why);
 }
 
@@ -824,7 +854,7 @@ static void feed(struct abisa_tx *tx, int64_t now, uint32_t ordinal,
 {
 	struct abisa_builder *b = &tx->builder;
 	struct abisa_buf bufs[ABISA_MAX_BIS];
-	uint32_t bpos = ABISA_FRAMES_PER_WINDOW * b->window + b->frame_in_window;
+	uint32_t bpos = abisa_builder_pos(b);
 	int r;
 
 	if (bpos != pos) {
@@ -845,6 +875,8 @@ static void feed(struct abisa_tx *tx, int64_t now, uint32_t ordinal,
 		bufs[i].p = sdu[i];
 		bufs[i].len = tx->cfg.sdu_len;
 	}
+	/* A version 2 payload takes its timestamp when its last frame is pushed. */
+	abisa_builder_set_clock(b, (uint32_t)(now / 1000000) + tx->cfg.ts_base);
 	r = abisa_builder_push(b, ordinal, bufs);
 	if (r < 0) {
 		log_w(tx, now, "T ERR what=hash err=%d f=%lu", r, ul(ordinal));
@@ -860,7 +892,8 @@ static void feed(struct abisa_tx *tx, int64_t now, uint32_t ordinal,
 
 static void handle_entry(struct abisa_tx *tx, int64_t now, struct abisa_tx_frame *e)
 {
-	uint32_t fpp = FPP(tx);
+	/* Frames per payload of the version the writer builds (the TX side may be ahead). */
+	uint32_t fpp = abisa_frames_per_window(tx->w_proto) * (uint32_t)tx->w_n;
 
 	switch (e->kind) {
 	case ABISA_TXR_GAP:
@@ -879,6 +912,22 @@ static void handle_entry(struct abisa_tx *tx, int64_t now, struct abisa_tx_frame
 		abisa_builder_drop_partial(&tx->builder);
 		tx->w_hash_on = true;
 		tx->placeholder_due = false;
+		break;
+	case ABISA_TXR_PROTO:
+		/* The frames from here on build payloads of another version. */
+		if (abisa_builder_set_version(&tx->builder, (uint8_t)e->count, e->pos) != 0) {
+			log_w(tx, now, "T ERR what=proto v=%u n=%u", (unsigned int)e->count,
+			      (unsigned int)e->pos);
+			break;
+		}
+		tx->w_proto = (uint8_t)e->count;
+		tx->w_n = e->pos;
+		if (tx->have_pend) {
+			nowrite(tx, now, &tx->pend, "proto");
+			tx->have_pend = false;
+		}
+		/* With hashing off, the placeholder takes the new version's size. */
+		tx->placeholder_due = !tx->w_hash_on;
 		break;
 	case ABISA_TXR_FRAME:
 		if (e->flags & ABISA_TXR_F_GAP) {
@@ -905,41 +954,51 @@ static void handle_entry(struct abisa_tx *tx, int64_t now, struct abisa_tx_frame
 	}
 }
 
+/* Hashes from..to-1 as hex, comma-separated: 8 digits each (version 1) or 16 (version 2). */
 static void put_hashes(char *buf, size_t size, const struct abisa_unsigned *u, unsigned int from,
 		       unsigned int to)
 {
+	const unsigned int hl = abisa_hash_len(u->version);
 	size_t n = 0;
 
 	buf[0] = '\0';
-	for (unsigned int i = from; i < to && n + 10 < size; i++) {
-		int w = snprintf(buf + n, size - n, "%s%02x%02x%02x%02x", i > from ? "," : "",
-				 u->hashes[i][0], u->hashes[i][1], u->hashes[i][2], u->hashes[i][3]);
-		if (w < 0) {
-			break;
+	for (unsigned int i = from; i < to && n + 2u * hl + 2u < size; i++) {
+		const uint8_t *h = abisa_unsigned_hash(u, i);
+
+		if (i > from) {
+			buf[n++] = ',';
 		}
-		n += (size_t)w;
+		for (unsigned int k = 0; k < hl; k++) {
+			snprintf(buf + n, size - n, "%02x", h[k]);
+			n += 2u;
+		}
 	}
 }
 
+/* Hashes on a T PAY line and on each T PAYH line: version 1, and half as many in version 2. */
 #define PAY_LINE_HASHES  8u
 #define PAYH_LINE_HASHES 14u
 
 static void log_pay(struct abisa_tx *tx, int64_t now, const struct abisa_unsigned *u, uint32_t ts,
 		    uint16_t lag, uint32_t bid, const char *flt)
 {
-	unsigned int nh = (unsigned int)tx->cfg.num_bis * tx->cfg.hashes_per_bis;
-	unsigned int first = nh < PAY_LINE_HASHES ? nh : PAY_LINE_HASHES;
+	const bool v2 = u->version == ABISA_VERSION_2;
+	const unsigned int per_pay = v2 ? PAY_LINE_HASHES / 2u : PAY_LINE_HASHES;
+	const unsigned int per_payh = v2 ? PAYH_LINE_HASHES / 2u : PAYH_LINE_HASHES;
+	const unsigned int c = air(u->version, u->counter);
+	unsigned int nh = (unsigned int)tx->cfg.num_bis * u->hashes_per_bis;
+	unsigned int first = nh < per_pay ? nh : per_pay;
 	char h[PAYH_LINE_HASHES * 9 + 1];
 
 	put_hashes(h, sizeof(h), u, 0, first);
-	log_w(tx, now, "T PAY c=%u ts=%lu lag=%04x f=%lu h=%s bid=%06lx%s%s", (unsigned int)u->counter,
-	      ul(ts), (unsigned int)lag, ul(u->first_frame), h, ul(bid & 0xFFFFFFu),
-	      flt != NULL ? " flt=" : "", flt != NULL ? flt : "");
-	for (unsigned int i = first; i < nh; i += PAYH_LINE_HASHES) {
-		unsigned int to = i + PAYH_LINE_HASHES < nh ? i + PAYH_LINE_HASHES : nh;
+	log_w(tx, now, "T PAY c=%u ts=%lu lag=%04x f=%lu h=%s bid=%06lx%s%s%s", c, ul(ts),
+	      (unsigned int)lag, ul(u->first_frame), h, ul(bid & 0xFFFFFFu),
+	      flt != NULL ? " flt=" : "", flt != NULL ? flt : "", v2 ? " v=2" : "");
+	for (unsigned int i = first; i < nh; i += per_payh) {
+		unsigned int to = i + per_payh < nh ? i + per_payh : nh;
 
 		put_hashes(h, sizeof(h), u, i, to);
-		log_w(tx, now, "T PAYH c=%u i=%u h=%s", (unsigned int)u->counter, i, h);
+		log_w(tx, now, "T PAYH c=%u i=%u h=%s", c, i, h);
 	}
 }
 
@@ -1020,7 +1079,7 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 	}
 
 	if (act == WR_PLACEHOLDER) {
-		len = abisa_wire_placeholder(tx->cfg.num_bis, tx->cfg.hashes_per_bis, tx->ad,
+		len = abisa_wire_placeholder(tx->w_proto, tx->cfg.num_bis, tx->w_n, tx->ad,
 					    sizeof(tx->ad));
 		err = tx->cfg.port->write_pa(tx->cfg.user, tx->ad, len);
 		lock(tx);
@@ -1089,7 +1148,8 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 				pf->c1 = h->counter;
 			}
 			pf->done++;
-			pf->next_us = now + (int64_t)FPP(tx) * tx->cfg.sdu_interval_us;
+			pf->next_us = now + (int64_t)abisa_frames_per_window(tx->w_proto) *
+						    tx->w_n * tx->cfg.sdu_interval_us;
 			if (pf->done >= pf->count) {
 				last = true;
 				n = pf->done;
@@ -1109,10 +1169,11 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 			log_w(tx, now, "T ERR what=pa_write err=%d c=%u flt=replay", err,
 			      (unsigned int)h->counter);
 		} else {
-			log_w(tx, now, "T PAY c=%u ts=%lu lag=%04x f=- h=- bid=%06lx flt=replay",
+			log_w(tx, now, "T PAY c=%u ts=%lu lag=%04x f=- h=- bid=%06lx flt=replay%s",
 			      (unsigned int)h->counter, ul(h->timestamp),
 			      (unsigned int)abisa_get_le16(&h->ad[ABISA_OFF_LAG]),
-			      ul(abisa_get_le24(&h->ad[ABISA_OFF_BCAST_ID])));
+			      ul(abisa_get_le24(&h->ad[ABISA_OFF_BCAST_ID])),
+			      h->ad[ABISA_OFF_VERSION] == ABISA_VERSION_2 ? " v=2" : "");
 			log_w(tx, now, "T FLT kind=replay ev=apply c=%u age=%lu exp=alr:replay",
 			      (unsigned int)h->counter, ul(age));
 		}
@@ -1126,6 +1187,12 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 	/* WR_PAYLOAD: stamp, sign, write. */
 	u = tx->pend;
 	tx->have_pend = false;
+	const bool v2 = u.version == ABISA_VERSION_2;
+	const unsigned int c_air = air(u.version, u.counter);
+
+	if (v2) {
+		ts = u.timestamp; /* fixed when the payload completed: it salts the hashes */
+	}
 	if ((int32_t)(completed - tx->pend_sdu_after) > 0) {
 		uint32_t frames = completed - tx->pend_sdu_after;
 
@@ -1134,18 +1201,19 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 	lag = lag_on ? (uint16_t)(lag | ABISA_LAG_PRESENT) : 0u;
 	{
 		struct abisa_fields fl = {
+			.version = u.version,
 			.broadcast_id = fk == ABISA_TXF_BCID ? bid ^ 1u : bid,
 			.timestamp = ts,
 			.counter = u.counter,
 			.lag_field = lag,
 			.num_bis = tx->cfg.num_bis,
-			.hashes_per_bis = tx->cfg.hashes_per_bis,
+			.hashes_per_bis = u.hashes_per_bis,
 		};
 
-		len = abisa_wire_encode(&fl, &u.hashes[0][0], tx->ad, sizeof(tx->ad));
+		len = abisa_wire_encode(&fl, u.hashes, tx->ad, sizeof(tx->ad));
 	}
 	if (len == 0) {
-		log_w(tx, now, "T ERR what=encode_ad c=%u", (unsigned int)u.counter);
+		log_w(tx, now, "T ERR what=encode_ad c=%u", c_air);
 		return true;
 	}
 	/* Faults inside the signed region: the signature stays valid. */
@@ -1156,18 +1224,22 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 	} else if (fk == ABISA_TXF_MALFORMED && fr.mal == ABISA_TX_MAL_N0) {
 		tx->ad[ABISA_OFF_NUM_HASH] = 0;
 	} else if (fk == ABISA_TXF_MALFORMED && fr.mal == ABISA_TX_MAL_BN) {
-		tx->ad[ABISA_OFF_NUM_HASH] = (uint8_t)((ABISA_MAX_HASHES + 1u) / tx->cfg.num_bis);
+		/* B x N just over the version's limit: 44 > 43 or 22 > 21. */
+		const unsigned int max = abisa_max_hashes(u.version);
+
+		tx->ad[ABISA_OFF_NUM_HASH] = (uint8_t)((max + 1u) / tx->cfg.num_bis);
 		tx->ad[ABISA_OFF_NUM_BIS] = tx->cfg.num_bis;
-		if ((unsigned int)tx->ad[ABISA_OFF_NUM_BIS] * tx->ad[ABISA_OFF_NUM_HASH] <=
-		    ABISA_MAX_HASHES) {
+		if ((unsigned int)tx->ad[ABISA_OFF_NUM_BIS] * tx->ad[ABISA_OFF_NUM_HASH] <= max) {
 			tx->ad[ABISA_OFF_NUM_HASH]++;
 		}
+	} else if (fk == ABISA_TXF_MALFORMED && fr.mal == ABISA_TX_MAL_RSV && v2) {
+		tx->ad[ABISA_OFF_V2_RESERVED] = 0x01;
 	}
 	if (abisa_sign_ad(tx->cfg.crypto, tx->ad, len) != 0) {
 		lock(tx);
 		tx->st_errors++;
 		unlock(tx);
-		log_w(tx, now, "T ERR what=sign c=%u", (unsigned int)u.counter);
+		log_w(tx, now, "T ERR what=sign c=%u", c_air);
 		nowrite(tx, now, &u, "error");
 		return true;
 	}
@@ -1202,7 +1274,7 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 		tx->wrote_any = true;
 		tx->st_writes++;
 		tx->last_lag = lag;
-		tx->last_counter = u.counter;
+		tx->last_counter = (uint16_t)c_air;
 		tx->have_last = true;
 		if (fk != ABISA_TXF_NONE && pf->kind == fk && tx->paf_seq == paf_seq) {
 			pf->bit += 97u;
@@ -1219,7 +1291,7 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 			pf->until_us = now + (int64_t)pf->req.ms * 1000;
 			pf->any = false;
 			log_l(tx, now, "T FLT kind=freeze ev=apply c=%u ms=%lu exp=alr:frozen_pa",
-			      (unsigned int)u.counter, ul(pf->req.ms));
+			      c_air, ul(pf->req.ms));
 			*deadline = min64(*deadline, pf->until_us);
 		} else if (fk == ABISA_TXF_NONE && pf->kind == ABISA_TXF_REPLAY && !pf->active &&
 			   tx->paf_seq == paf_seq) {
@@ -1231,7 +1303,7 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 	unlock(tx);
 
 	if (err != 0) {
-		log_w(tx, now, "T ERR what=pa_write err=%d c=%u", err, (unsigned int)u.counter);
+		log_w(tx, now, "T ERR what=pa_write err=%d c=%u", err, c_air);
 		nowrite(tx, now, &u, "error");
 		return true;
 	}
@@ -1240,7 +1312,7 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 
 		memcpy(h->ad, tx->ad, len);
 		h->len = (uint16_t)len;
-		h->counter = u.counter;
+		h->counter = (uint16_t)c_air;
 		h->timestamp = ts;
 		tx->hist_n++;
 	}
@@ -1248,20 +1320,20 @@ static bool write_step(struct abisa_tx *tx, int64_t now, int64_t *deadline)
 		fk == ABISA_TXF_NONE ? NULL : abisa_tx_fault_name(fk));
 	switch (fk) {
 	case ABISA_TXF_BADSIG:
-		log_w(tx, now, "T FLT kind=badsig ev=apply c=%u bit=%lu exp=alr:signature",
-		      (unsigned int)u.counter, ul(bit % (ABISA_SIG_LEN * 8u)));
+		log_w(tx, now, "T FLT kind=badsig ev=apply c=%u bit=%lu exp=alr:signature", c_air,
+		      ul(bit % (ABISA_SIG_LEN * 8u)));
 		break;
 	case ABISA_TXF_BCID:
 		log_w(tx, now, "T FLT kind=bcid ev=apply c=%u bid=%06lx exp=alr:broadcast_id",
-		      (unsigned int)u.counter, ul(bid ^ 1u));
+		      c_air, ul(bid ^ 1u));
 		break;
 	case ABISA_TXF_MALFORMED:
 		log_w(tx, now, "T FLT kind=malformed ev=apply c=%u mk=%s len=%lu exp=alr:malformed",
-		      (unsigned int)u.counter, abisa_tx_malformed_name(fr.mal), ul((uint32_t)len));
+		      c_air, abisa_tx_malformed_name(fr.mal), ul((uint32_t)len));
 		break;
 	case ABISA_TXF_VERSION:
-		log_w(tx, now, "T FLT kind=version ev=apply c=%u v=%u exp=cv:unsupported",
-		      (unsigned int)u.counter, (unsigned int)fr.version);
+		log_w(tx, now, "T FLT kind=version ev=apply c=%u v=%u exp=cv:unsupported", c_air,
+		      (unsigned int)fr.version);
 		break;
 	default:
 		break;
@@ -1313,14 +1385,20 @@ int abisa_tx_init(struct abisa_tx *tx, const struct abisa_tx_cfg *cfg)
 		return -1;
 	}
 	const struct abisa_tx_port *p = cfg->port;
+	const uint8_t proto = cfg->proto != 0u ? cfg->proto : (uint8_t)ABISA_VERSION_2;
+	const uint8_t n1 = cfg->hashes_per_bis != 0u ? cfg->hashes_per_bis : 4u;
+	const uint8_t n2 = cfg->v2_windows_per_bis != 0u ? cfg->v2_windows_per_bis : 2u;
 	struct abisa_builder_cfg bc = {
+		.version = proto,
 		.broadcast_id = cfg->broadcast_id & 0xFFFFFFu,
 		.num_bis = cfg->num_bis,
-		.hashes_per_bis = cfg->hashes_per_bis,
+		.hashes_per_bis = proto == ABISA_VERSION_2 ? n2 : n1,
 	};
 
+	/* Both hashes are needed: "abisa proto" may switch the version while streaming. */
 	if (p == NULL || p->encode == NULL || p->send == NULL || p->write_pa == NULL ||
 	    p->log == NULL || cfg->crypto == NULL || cfg->crypto->cmac4 == NULL ||
+	    cfg->crypto->sha256_8 == NULL || !abisa_version_supported(proto) ||
 	    cfg->crypto->ed25519_sign == NULL || cfg->sdu_len == 0u ||
 	    cfg->sdu_len > ABISA_TX_MAX_SDU || cfg->sdu_interval_us == 0u ||
 	    cfg->queue_depth == 0u || cfg->queue_depth > ABISA_TX_MAX_DEPTH ||
@@ -1335,6 +1413,14 @@ int abisa_tx_init(struct abisa_tx *tx, const struct abisa_tx_cfg *cfg)
 	}
 	tx->cfg = *cfg;
 	tx->cfg.broadcast_id &= 0xFFFFFFu;
+	tx->cfg.proto = proto;
+	tx->cfg.hashes_per_bis = n1;
+	tx->cfg.v2_windows_per_bis = n2;
+	tx->proto = proto;
+	tx->n = bc.hashes_per_bis;
+	tx->fpp = (uint16_t)(abisa_frames_per_window(proto) * tx->n);
+	tx->w_proto = proto;
+	tx->w_n = tx->n;
 	tx->hash_on = cfg->hash_on;
 	tx->w_hash_on = cfg->hash_on;
 	tx->placeholder_due = !cfg->hash_on;
@@ -1363,9 +1449,49 @@ void abisa_tx_set_hash(struct abisa_tx *tx, int64_t now_us, bool on)
 		}
 		push_marker(tx, now_us, on ? ABISA_TXR_HASH_ON : ABISA_TXR_HASH_OFF);
 		log_l(tx, now_us, "T INF kind=%s c=%u", on ? "hash_on" : "hash_off",
-		      (unsigned int)tx->pay_ctr);
+		      cair(tx, tx->pay_ctr));
 	}
 	unlock(tx);
+}
+
+int abisa_tx_set_proto(struct abisa_tx *tx, int64_t now_us, uint8_t version)
+{
+	if (tx == NULL || !tx->ok || !abisa_version_supported(version)) {
+		return -EINVAL;
+	}
+	const uint8_t n = version == ABISA_VERSION_2 ? tx->cfg.v2_windows_per_bis
+						      : tx->cfg.hashes_per_bis;
+	struct abisa_tx_frame *e;
+	int err = 0;
+
+	lock(tx);
+	if (tx->proto == version) {
+		unlock(tx);
+		return 0;
+	}
+	e = ring_reserve(tx, 0);
+	if ((unsigned int)tx->cfg.num_bis * n > abisa_max_hashes(version) ||
+	    (version == ABISA_VERSION_2 && n > ABISA_V2_BUILD_WINDOWS)) {
+		err = -EINVAL;
+	} else if (tx->txf.kind != ABISA_TXF_NONE || tx->paf.kind != ABISA_TXF_NONE ||
+		   tx->suspended || tx->holding || e == NULL) {
+		/* Fault positions count frames of the old version: clear them first. */
+		err = -EBUSY;
+	} else {
+		tx->proto = version;
+		tx->n = n;
+		tx->fpp = (uint16_t)(abisa_frames_per_window(version) * n);
+		tx_gap(tx);
+		memset(e, 0, offsetof(struct abisa_tx_frame, sdu));
+		e->kind = ABISA_TXR_PROTO;
+		e->count = version;
+		e->pos = n;
+		ring_commit(tx);
+		log_l(tx, now_us, "T INF kind=proto v=%u n=%u c=%u", (unsigned int)version,
+		      (unsigned int)n, cair(tx, tx->pay_ctr));
+	}
+	unlock(tx);
+	return err;
 }
 
 void abisa_tx_set_lag(struct abisa_tx *tx, int64_t now_us, bool on)
@@ -1422,7 +1548,7 @@ static void clear_all(struct abisa_tx *tx, int64_t now)
 		char cr[24], fr[24];
 
 		log_l(tx, now, "T FLT kind=alter45 ev=end c=%s f=%s why=clear exp=alr:altered",
-		      range(cr, sizeof(cr), tx->txf.c0, tx->pay_ctr),
+		      range(cr, sizeof(cr), cair(tx, tx->txf.c0), cair(tx, tx->pay_ctr)),
 		      range(fr, sizeof(fr), tx->txf.f0, tx->txf.f1));
 	}
 	if (tx->paf.kind == ABISA_TXF_FREEZE && tx->paf.active) {
@@ -1448,11 +1574,12 @@ int abisa_tx_fault(struct abisa_tx *tx, int64_t now_us, const struct abisa_tx_fa
 	char extra[48] = "";
 	int err;
 
-	err = abisa_tx_fault_check(&r, tx->cfg.num_bis, tx->cfg.hashes_per_bis);
+	lock(tx);
+	err = abisa_tx_fault_check(&r, tx->proto, tx->cfg.num_bis, tx->n);
 	if (err != 0) {
+		unlock(tx);
 		return err;
 	}
-	lock(tx);
 	if (r.kind == ABISA_TXF_CLEAR) {
 		clear_all(tx, now_us);
 		unlock(tx);
@@ -1547,7 +1674,9 @@ void abisa_tx_get_status(struct abisa_tx *tx, struct abisa_tx_status *st)
 	st->spacing_ms = tx->spacing_us / 1000u;
 	st->broadcast_id = tx->cfg.broadcast_id;
 	st->num_bis = tx->cfg.num_bis;
-	st->hashes_per_bis = tx->cfg.hashes_per_bis;
+	st->proto = tx->proto;
+	st->hashes_per_bis = tx->n;
+	st->frames_per_payload = tx->fpp;
 	st->depth = tx->depth;
 	st->in_flight = (uint8_t)in_flight(tx);
 	st->next_ordinal = tx->next_ordinal;

@@ -20,6 +20,7 @@
 #include "fake_psa.h"
 #include "abisa/abisa_wire.h"
 #include "abisa_crypto_psa.h"
+#include "abisa_v2_vectors.h"
 
 static void reset_before(void *fixture)
 {
@@ -81,7 +82,7 @@ ZTEST(crypto_psa_tests, test_cmac_scatter_and_abort_paths)
 		{.p = NULL, .len = 0},
 		{.p = b, .len = sizeof(b)},
 	};
-	uint8_t out1[ABISA_HASH_LEN], out2[ABISA_HASH_LEN];
+	uint8_t out1[ABISA_V1_HASH_LEN], out2[ABISA_V1_HASH_LEN];
 	uint8_t flat[] = {1, 2, 3, 4, 5};
 	struct abisa_buf single = {.p = flat, .len = sizeof(flat)};
 
@@ -93,7 +94,7 @@ ZTEST(crypto_psa_tests, test_cmac_scatter_and_abort_paths)
 	zassert_mem_equal(g_fake_psa.last_mac_msg, flat, sizeof(flat));
 
 	zassert_equal(ops.cmac4(ops.ctx, &single, 1, out2), 0);
-	zassert_mem_equal(out1, out2, ABISA_HASH_LEN);
+	zassert_mem_equal(out1, out2, ABISA_V1_HASH_LEN);
 	zassert_equal(g_fake_psa.active_mac_ops, 0);
 
 	g_fake_psa.mac_setup_status = PSA_ERROR_BAD_STATE;
@@ -118,6 +119,229 @@ ZTEST(crypto_psa_tests, test_cmac_scatter_and_abort_paths)
 	zassert_equal(ops.cmac4(ops.ctx, &single, 1, out1), -1);
 	zassert_equal(g_fake_psa.mac_abort_calls, 3);
 	zassert_equal(g_fake_psa.active_mac_ops, 0);
+}
+
+/* The frames of a window: 10 SDUs of sdu_len octets, concatenated in audio. */
+static void window_of(struct abisa_buf frames[ABISA_V2_FRAMES_PER_WINDOW], const uint8_t *audio,
+		      size_t sdu_len)
+{
+	for (unsigned int i = 0; i < ABISA_V2_FRAMES_PER_WINDOW; i++) {
+		frames[i].p = &audio[sdu_len * i];
+		frames[i].len = sdu_len;
+	}
+}
+
+/*
+ * The reference vectors of payload version 2 through the PSA backend
+ * (PSA_ALG_SHA_256): SHA-256(salt || 400 octets), first 8 octets, for
+ * Broadcast_ID 0x123456, Timestamp 0x692F7D80, Counter 42, BIS_index 1.
+ */
+ZTEST(crypto_psa_tests, test_sha256_reference_vectors)
+{
+	static const uint8_t salt_win0[ABISA_V2_SALT_LEN] = {
+		0x56, 0x34, 0x12, 0x80, 0x7d, 0x2f, 0x69, 0x2a, 0x01, 0x00,
+	};
+	static const uint8_t salt_win1[ABISA_V2_SALT_LEN] = {
+		0x56, 0x34, 0x12, 0x80, 0x7d, 0x2f, 0x69, 0x2a, 0x01, 0x01,
+	};
+	/* The salt of window 0 with its Broadcast_ID and Timestamp big-endian: wrong. */
+	static const uint8_t salt_big_endian[ABISA_V2_SALT_LEN] = {
+		0x12, 0x34, 0x56, 0x69, 0x2f, 0x7d, 0x80, 0x2a, 0x01, 0x00,
+	};
+	static const uint8_t vec1[ABISA_V2_HASH_LEN] = {
+		0x01, 0x15, 0xe0, 0x3a, 0x70, 0xd8, 0x53, 0x17,
+	};
+	static const uint8_t vec2[ABISA_V2_HASH_LEN] = {
+		0xbb, 0x49, 0x29, 0xf3, 0xee, 0xd7, 0x85, 0x5f,
+	};
+	static const uint8_t guard[ABISA_V2_HASH_LEN] = {
+		0x5b, 0x59, 0xf1, 0xcd, 0xbe, 0xb8, 0x53, 0x27,
+	};
+	static uint8_t audio[400];
+	struct abisa_buf frames[ABISA_V2_FRAMES_PER_WINDOW];
+	uint8_t salt[ABISA_V2_SALT_LEN], h[ABISA_V2_HASH_LEN];
+	struct abisa_psa psa;
+	struct abisa_crypto ops;
+
+	zassert_equal(abisa_psa_init(&psa, &ops, NULL), 0);
+	zassert_not_null(ops.sha256_8);
+	window_of(frames, audio, 40);
+
+	/* Vec 1: window 0 over 400 zero octets. */
+	memset(audio, 0, sizeof(audio));
+	abisa_v2_salt(salt, 0x123456u, 0x692F7D80u, 42, 1, 0);
+	zassert_mem_equal(salt, salt_win0, sizeof(salt));
+	zassert_equal(abisa_v2_window_hash(&ops, salt, frames, h), 0);
+	zassert_mem_equal(h, vec1, sizeof(h));
+	/* The 410 octets went to the driver in one call: the salt, then the audio. */
+	zassert_equal(g_fake_psa.hash_compute_calls, 1);
+	zassert_equal(g_fake_psa.hash_setup_calls, 0);
+	zassert_equal(g_fake_psa.last_hash_len, 410u);
+	zassert_mem_equal(g_fake_psa.last_hash_msg, salt_win0, sizeof(salt_win0));
+	zassert_mem_equal(&g_fake_psa.last_hash_msg[10], audio, sizeof(audio));
+
+	/* Vec 2: window 1 over the ramp 00 01 .. FF 00 .. 8F. */
+	for (size_t i = 0; i < sizeof(audio); i++) {
+		audio[i] = (uint8_t)i;
+	}
+	abisa_v2_salt(salt, 0x123456u, 0x692F7D80u, 42, 1, 1);
+	zassert_mem_equal(salt, salt_win1, sizeof(salt));
+	zassert_equal(abisa_v2_window_hash(&ops, salt, frames, h), 0);
+	zassert_mem_equal(h, vec2, sizeof(h));
+	zassert_mem_equal(&g_fake_psa.last_hash_msg[10], audio, sizeof(audio));
+
+	/*
+	 * The byte-order guard: a big-endian salt gives another hash, which
+	 * must never be taken for Vec 1.
+	 */
+	memset(audio, 0, sizeof(audio));
+	zassert_equal(abisa_v2_window_hash(&ops, salt_big_endian, frames, h), 0);
+	zassert_mem_equal(h, guard, sizeof(h));
+	zassert_true(memcmp(h, vec1, sizeof(h)) != 0);
+	zassert_true(memcmp(salt_win0, salt_big_endian, sizeof(salt_win0)) != 0);
+	zassert_equal(g_fake_psa.active_hash_ops, 0);
+	abisa_psa_deinit(&psa);
+}
+
+/* Every SHA-256, window-hash and salt-guard vector of tests/vectors, through the backend. */
+ZTEST(crypto_psa_tests, test_sha256_vector_file)
+{
+	struct abisa_psa psa;
+	struct abisa_crypto ops;
+	uint8_t h[ABISA_V2_HASH_LEN];
+
+	zassert_equal(abisa_psa_init(&psa, &ops, NULL), 0);
+	for (size_t i = 0; i < ARRAY_SIZE(xv2_sha256_vectors); i++) {
+		const struct xv2_sha256 *x = &xv2_sha256_vectors[i];
+		const struct abisa_buf part = {.p = x->msg, .len = x->msg_len};
+
+		zassert_equal(ops.sha256_8(ops.ctx, &part, 1, h), 0);
+		zassert_mem_equal(h, x->digest, sizeof(h), "sha256 vector %zu", i);
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(xv2_hash_vectors); i++) {
+		const struct xv2_hash *x = &xv2_hash_vectors[i];
+		struct abisa_buf frames[ABISA_V2_FRAMES_PER_WINDOW];
+		uint8_t salt[ABISA_V2_SALT_LEN];
+
+		abisa_v2_salt(salt, x->broadcast_id, x->timestamp, x->counter, x->bis_index,
+			      x->window_index);
+		zassert_mem_equal(salt, x->salt, sizeof(salt), "%s", x->name);
+		window_of(frames, x->audio, x->sdu_len);
+		zassert_equal(abisa_v2_window_hash(&ops, salt, frames, h), 0, "%s", x->name);
+		zassert_mem_equal(h, x->hash, sizeof(h), "%s", x->name);
+		zassert_equal(g_fake_psa.last_hash_len, sizeof(salt) + x->audio_len, "%s", x->name);
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(xv2_guard_vectors); i++) {
+		const struct xv2_guard *x = &xv2_guard_vectors[i];
+		struct abisa_buf frames[ABISA_V2_FRAMES_PER_WINDOW];
+
+		window_of(frames, x->audio, x->audio_len / ABISA_V2_FRAMES_PER_WINDOW);
+		zassert_equal(abisa_v2_window_hash(&ops, x->right_salt, frames, h), 0);
+		zassert_mem_equal(h, x->right_hash, sizeof(h), "%s", x->name);
+		zassert_equal(abisa_v2_window_hash(&ops, x->wrong_salt, frames, h), 0);
+		zassert_mem_equal(h, x->wrong_hash, sizeof(h), "%s", x->name);
+		zassert_true(memcmp(x->wrong_hash, x->right_hash, sizeof(h)) != 0, "%s", x->name);
+	}
+	zassert_equal(g_fake_psa.active_hash_ops, 0);
+	abisa_psa_deinit(&psa);
+}
+
+/*
+ * Input that fits the backend's buffer goes to the driver in one call;
+ * longer input part by part, skipping empty parts. Both give the same hash,
+ * and every failure is reported with no hash operation left open.
+ */
+ZTEST(crypto_psa_tests, test_sha256_scatter_and_error_paths)
+{
+	static uint8_t big[ABISA_PSA_HASH_IN + 37u];
+	uint8_t a[] = {1, 2, 3};
+	uint8_t b[] = {4, 5};
+	uint8_t flat[] = {1, 2, 3, 4, 5};
+	struct abisa_buf parts[] = {
+		{.p = a, .len = sizeof(a)},
+		{.p = NULL, .len = 0},
+		{.p = b, .len = sizeof(b)},
+	};
+	struct abisa_buf single = {.p = flat, .len = sizeof(flat)};
+	struct abisa_buf halves[3];
+	uint8_t out1[ABISA_V2_HASH_LEN], out2[ABISA_V2_HASH_LEN], digest[32];
+	struct abisa_psa psa;
+	struct abisa_crypto ops;
+
+	zassert_equal(abisa_psa_init(&psa, &ops, NULL), 0);
+
+	/* Short input: gathered, one psa_hash_compute. */
+	zassert_equal(ops.sha256_8(ops.ctx, parts, ARRAY_SIZE(parts), out1), 0);
+	zassert_equal(g_fake_psa.hash_compute_calls, 1);
+	zassert_equal(g_fake_psa.hash_update_calls, 0);
+	zassert_equal(g_fake_psa.last_hash_len, sizeof(flat));
+	zassert_mem_equal(g_fake_psa.last_hash_msg, flat, sizeof(flat));
+	zassert_equal(ops.sha256_8(ops.ctx, &single, 1, out2), 0);
+	zassert_mem_equal(out1, out2, sizeof(out1));
+	fake_psa_sha256(flat, sizeof(flat), digest);
+	zassert_mem_equal(out1, digest, sizeof(out1)); /* the first 8 octets, in digest order */
+
+	/* Exactly the buffer's size still goes in one call. */
+	for (size_t i = 0; i < sizeof(big); i++) {
+		big[i] = (uint8_t)(i * 7u + 1u);
+	}
+	halves[0] = (struct abisa_buf){.p = big, .len = 100};
+	halves[1] = (struct abisa_buf){.p = NULL, .len = 0};
+	halves[2] = (struct abisa_buf){.p = &big[100], .len = ABISA_PSA_HASH_IN - 100u};
+	zassert_equal(ops.sha256_8(ops.ctx, halves, 3, out1), 0);
+	zassert_equal(g_fake_psa.hash_compute_calls, 3);
+	zassert_equal(g_fake_psa.hash_setup_calls, 0);
+	fake_psa_sha256(big, ABISA_PSA_HASH_IN, digest);
+	zassert_mem_equal(out1, digest, sizeof(out1));
+
+	/* One octet more: setup, an update per part that isn't empty, finish. */
+	halves[2].len = sizeof(big) - 100u;
+	zassert_equal(ops.sha256_8(ops.ctx, halves, 3, out1), 0);
+	zassert_equal(g_fake_psa.hash_compute_calls, 3);
+	zassert_equal(g_fake_psa.hash_setup_calls, 1);
+	zassert_equal(g_fake_psa.hash_update_calls, 2);
+	zassert_equal(g_fake_psa.hash_finish_calls, 1);
+	zassert_equal(g_fake_psa.last_hash_len, sizeof(big));
+	fake_psa_sha256(big, sizeof(big), digest);
+	zassert_mem_equal(out1, digest, sizeof(out1));
+	zassert_equal(g_fake_psa.active_hash_ops, 0);
+
+	/* The one-call path: a failing driver, and a digest of the wrong length. */
+	g_fake_psa.hash_compute_status = PSA_ERROR_HARDWARE_FAILURE;
+	zassert_equal(ops.sha256_8(ops.ctx, &single, 1, out1), -1);
+	zassert_equal(psa.last_status, PSA_ERROR_HARDWARE_FAILURE);
+	g_fake_psa.hash_compute_status = PSA_SUCCESS;
+	g_fake_psa.override_hash_len = 20u;
+	zassert_equal(ops.sha256_8(ops.ctx, &single, 1, out1), -1);
+	g_fake_psa.override_hash_len = 0u;
+
+	/* The part-by-part path: setup, update and finish failures, each without a leak. */
+	g_fake_psa.hash_setup_status = PSA_ERROR_BAD_STATE;
+	zassert_equal(ops.sha256_8(ops.ctx, halves, 3, out1), -1);
+	zassert_equal(psa.last_status, PSA_ERROR_BAD_STATE);
+	zassert_equal(g_fake_psa.hash_abort_calls, 0);
+	g_fake_psa.hash_setup_status = PSA_SUCCESS;
+	g_fake_psa.hash_update_status = PSA_ERROR_GENERIC_ERROR;
+	zassert_equal(ops.sha256_8(ops.ctx, halves, 3, out1), -1);
+	zassert_equal(g_fake_psa.hash_abort_calls, 1);
+	zassert_equal(g_fake_psa.active_hash_ops, 0);
+	g_fake_psa.hash_update_status = PSA_SUCCESS;
+	g_fake_psa.hash_finish_status = PSA_ERROR_GENERIC_ERROR;
+	zassert_equal(ops.sha256_8(ops.ctx, halves, 3, out1), -1);
+	zassert_equal(g_fake_psa.hash_abort_calls, 2);
+	zassert_equal(g_fake_psa.active_hash_ops, 0);
+	g_fake_psa.hash_finish_status = PSA_SUCCESS;
+	g_fake_psa.override_hash_len = 20u;
+	zassert_equal(ops.sha256_8(ops.ctx, halves, 3, out1), -1);
+	zassert_equal(g_fake_psa.hash_abort_calls, 3);
+	zassert_equal(g_fake_psa.active_hash_ops, 0);
+	g_fake_psa.override_hash_len = 0u;
+
+	/* And it works again afterwards. */
+	zassert_equal(ops.sha256_8(ops.ctx, &single, 1, out2), 0);
+	fake_psa_sha256(flat, sizeof(flat), digest);
+	zassert_mem_equal(out2, digest, sizeof(out2));
+	abisa_psa_deinit(&psa);
 }
 
 ZTEST(crypto_psa_tests, test_pub_cache_lru_and_verify_statuses)
@@ -226,6 +450,7 @@ ZTEST(crypto_psa_tests, test_sign_export_and_wire_roundtrip)
 	uint8_t pub[ABISA_KEY_LEN];
 	uint8_t ad[ABISA_MAX_AD_SIZE];
 	struct abisa_fields f = {
+		.version = ABISA_VERSION_1,
 		.broadcast_id = 0x123456u,
 		.counter = 7u,
 		.timestamp = 123u,
@@ -233,7 +458,7 @@ ZTEST(crypto_psa_tests, test_sign_export_and_wire_roundtrip)
 		.num_bis = 1u,
 		.hashes_per_bis = 2u,
 	};
-	const uint8_t hashes[2 * ABISA_HASH_LEN] = {
+	const uint8_t hashes[2 * ABISA_V1_HASH_LEN] = {
 		0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44,
 	};
 

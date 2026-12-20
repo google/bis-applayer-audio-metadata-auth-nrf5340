@@ -13,8 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * The "abisa" shell (docs/broadcaster.md): status, hash,
- * signal, lag, spacing, fault injection and frame logging.
+ * The "abisa" shell (docs/broadcaster.md): status, hash, payload
+ * version, signal, lag, spacing, fault injection and frame logging.
  */
 #include <ctype.h>
 #include <errno.h>
@@ -82,6 +82,17 @@ static const char *txp_role(char *buf, size_t size, int err, int8_t dbm)
 	return buf;
 }
 
+/* The payload version being built: its hash, windows and payload period. */
+static void print_proto(const struct shell *sh, const struct abisa_tx_status *st)
+{
+	const bool v2 = st->proto == ABISA_VERSION_2;
+
+	shell_print(sh, "payload version %u (%s, %u x %ums windows per BIS, %ums payloads)",
+		    st->proto, v2 ? "salted SHA-256" : "AES-CMAC", st->hashes_per_bis,
+		    (unsigned int)(abisa_frames_per_window(st->proto) * TX_SDU_US / 1000u),
+		    (unsigned int)(st->frames_per_payload * TX_SDU_US / 1000u));
+}
+
 /* Print broadcaster runtime, PA, radio, resume, and fault-injector status. */
 static int cmd_status(const struct shell *sh, size_t argc, char **argv)
 {
@@ -105,6 +116,7 @@ static int cmd_status(const struct shell *sh, size_t argc, char **argv)
 		    !g_tx.ok ? "not initialized"
 			     : (st.started ? (st.suspended ? "suspended" : "streaming")
 					   : "not started"));
+	print_proto(sh, &st);
 	shell_print(sh, "frames: next ordinal %u, sent %u, queue %u/%u, extra %u, skipped %u, "
 			"altered %u",
 		    st.next_ordinal, st.frames, st.in_flight, st.depth, st.extra, st.skipped,
@@ -196,6 +208,45 @@ static int cmd_hash(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+/*
+ * abisa proto [1|2]: the payload version, switched while it streams. The
+ * payload being built is dropped and the next frame starts one of the new
+ * version; the counter carries on. Not kept across a reset
+ * (CONFIG_ABISA_TX_PROTO).
+ */
+static int cmd_proto(const struct shell *sh, size_t argc, char **argv)
+{
+	struct abisa_tx_status st;
+	uint32_t version = 0;
+	int err;
+
+	if (!g_tx.ok) {
+		shell_error(sh, "engine not initialized");
+		return -EAGAIN;
+	}
+	if (argc > 1) {
+		if (!parse_u32(argv[1], ABISA_VERSION_2, &version) || version < ABISA_VERSION_1) {
+			shell_error(sh, "proto: 1 (AES-CMAC, 50ms windows) | 2 (salted SHA-256, "
+					"100ms windows)");
+			return -EINVAL;
+		}
+		err = abisa_tx_set_proto(&g_tx, tx_now_us(), (uint8_t)version);
+		if (err == -EBUSY) {
+			shell_error(sh, "a fault is armed or active, or the audio is suspended "
+					"(abisa fault clear)");
+			return err;
+		}
+		if (err != 0) {
+			shell_error(sh, "can't switch to version %u (%d)", (unsigned int)version,
+				    err);
+			return err;
+		}
+	}
+	abisa_tx_get_status(&g_tx, &st);
+	print_proto(sh, &st);
+	return 0;
+}
+
 /* Toggle the lag-present flag stamped into each signed ABISA payload. */
 static int cmd_lag(const struct shell *sh, size_t argc, char **argv)
 {
@@ -235,8 +286,8 @@ static int cmd_spacing(const struct shell *sh, size_t argc, char **argv)
 /* abisa pa [<ms> | default]: the PA interval, live and kept across resets (pa_interval.c). */
 static int cmd_pa(const struct shell *sh, size_t argc, char **argv)
 {
-	const uint32_t payload_us =
-		ABISA_FRAMES_PER_WINDOW * CONFIG_ABISA_TX_HASHES_PER_BIS * TX_SDU_US;
+	struct abisa_tx_status st;
+	uint32_t payload_us;
 	bool to_default;
 	uint16_t units;
 	char ms[16], was[16];
@@ -275,6 +326,11 @@ static int cmd_pa(const struct shell *sh, size_t argc, char **argv)
 		shell_print(sh, "kept across resets (abisa pa default: back to %ums)",
 			    CONFIG_ABISA_TX_PA_INTERVAL_MS);
 	}
+	/* Of the payload version being built; before the engine runs, of the boot version. */
+	abisa_tx_get_status(&g_tx, &st);
+	payload_us = g_tx.ok ? (uint32_t)st.frames_per_payload * TX_SDU_US
+			     : (CONFIG_ABISA_TX_PROTO == ABISA_VERSION_2 ? TX_V2_PERIOD_US
+								       : TX_V1_PERIOD_US);
 	if ((uint32_t)units * ABISA_TX_PA_UNIT_US > payload_us) {
 		shell_warn(sh, "longer than the %ums payload period: some payloads never go on air",
 			   (unsigned int)(payload_us / 1000u));
@@ -485,6 +541,8 @@ static int cmd_resume(const struct shell *sh, size_t argc, char **argv)
 SHELL_STATIC_SUBCMD_SET_CREATE(
 	abisa_cmds, SHELL_CMD(status, NULL, "Broadcaster state", cmd_status),
 	SHELL_CMD_ARG(hash, NULL, "on|off (off writes the placeholder AD)", cmd_hash, 2, 0),
+	SHELL_CMD_ARG(proto, NULL, "[1|2]: payload version (1: AES-CMAC, 2: salted SHA-256)",
+		      cmd_proto, 1, 1),
 	SHELL_CMD_ARG(signal, NULL, "varied | tone [hz] | silence | pattern [hz]", cmd_signal, 2,
 		      1),
 	SHELL_CMD_ARG(lag, NULL, "on|off (the lag-present bit)", cmd_lag, 2, 0),

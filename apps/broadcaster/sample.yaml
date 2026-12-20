@@ -42,6 +42,15 @@ tests:
     extra_configs:
       - CONFIG_ABISA_TX_NUM_BIS=2
       - CONFIG_ABISA_TX_HASHES_PER_BIS=4
+      - CONFIG_ABISA_TX_V2_WINDOWS_PER_BIS=2
+  abisa.broadcaster.proto_v1:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_TX_PROTO=1
+  abisa.broadcaster.v2_n4:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_TX_V2_WINDOWS_PER_BIS=4
   abisa.broadcaster.lab:
     build_only: true
     extra_args:

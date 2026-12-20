@@ -24,6 +24,12 @@
  *    RF air-gap divider, and Bottom BA Scope with 4 lanes in vertical order:
  *      A1 VERIFY (PA vs BA Hash), A2 RAW AUDIO (Raw Audio),
  *      A3 GATE (BASS Earbud Gate), A4 EARBUD (Earbud Audio, cyan).
+ *    A payload block is drawn by its own version: version 1 as before (4 windows
+ *    of 50ms, result letters), version 2 as 2 windows of 100ms per BIS that show
+ *    their 16-digit hashes (T2: the signed hash; A1: result letter, PA hash over
+ *    BA hash). Lanes T2 and A1 carry a version tag, and for a version 2 stream
+ *    lane A3 also plots the coverage credit and marks a credit deauthentication
+ *    apart from a tamper one.
  *  - Right column (split):
  *      Top: Compact Emerald-Teal Broadcast Assistant (BA) DK + verifier summary,
  *           with a green curved bracket (BA) feeding lanes A1-A3.
@@ -35,6 +41,7 @@
  */
 
 import { ACTIVE_RIGHT_DB, faultLabel, MUTED_LEFT_DB, WINDOW_MS } from './model.js';
+import { compareHashes, CREDIT_MAX, isHexHash, isMissingHash } from './parser.js';
 
 export const CANVAS_W = 1920;
 export const CANVAS_H = 1080;
@@ -84,6 +91,7 @@ export const PALETTE = Object.freeze({
   cyanWave: '#38BDF8',
   rawWave: '#34D399',
   slate: '#64748B',
+  credit: '#FBBF24',
 });
 
 // Exact base 1920x1080 coordinates.
@@ -172,6 +180,26 @@ function formatDb(db) {
   return `${db.toFixed(1)} dB`;
 }
 
+/**
+ * Colour of the coverage credit gauge by level: full enough, draining, nearly out.
+ */
+function creditColor(credit) {
+  if (credit >= 7) return PALETTE.ba.accent;
+  if (credit >= 3) return PALETTE.credit;
+  return PALETTE.orange;
+}
+
+/**
+ * Rows and columns of a payload block's window cells: 1 row per BIS, 1 column
+ * per window, when the cell count fits that grid; else a single row.
+ */
+function cellGrid(count, numBis, windows) {
+  if (count > 0 && numBis >= 1 && windows >= 1 && numBis * windows === count) {
+    return { rows: numBis, cols: windows };
+  }
+  return { rows: 1, cols: Math.max(1, count) };
+}
+
 export function selectFooterHashSlice(pa, ba, res) {
   const allOk = /^O+$/.test(res || '');
   let startIdx = 0;
@@ -202,6 +230,57 @@ export class ScopeRenderer {
     this.ctx = canvas.getContext('2d', { alpha: false });
     this.canvas.width = CANVAS_W;
     this.canvas.height = CANVAS_H;
+    this._hashFontCache = new Map();
+  }
+
+  /**
+   * Largest font size (px) at which 4 hex digits fit in `maxW`, or 0 if even
+   * the smallest does not. The fonts differ in width between systems, and the
+   * cells are narrow, so the digits may be drawn up to 18% condensed (fillText
+   * squeezes them into `maxW`) rather than smaller.
+   */
+  _hashFontSize(ctx, maxW) {
+    const key = Math.round(maxW * 2);
+    let size = this._hashFontCache.get(key);
+    if (size === undefined) {
+      size = 0;
+      for (const px of [10.5, 10, 9.5, 9, 8.5, 8]) {
+        ctx.font = `700 ${px}px ${FONT_MONO}`;
+        if (ctx.measureText('8888').width * 0.82 <= maxW) {
+          size = px;
+          break;
+        }
+      }
+      this._hashFontCache.set(key, size);
+    }
+    return size;
+  }
+
+  /**
+   * Draw a hash as rows of 4 hex digits, first digits on top, centred at `cx`
+   * and stacked down from `top`: up to `maxRows` rows, so 4 rows show all 16
+   * digits of a version 2 hash. A missing hash is 1 row of dashes. Returns the
+   * height used.
+   */
+  _drawHashRows(ctx, hash, cx, top, maxW, maxRows, color) {
+    const px = this._hashFontSize(ctx, maxW);
+    if (px === 0 || maxRows < 1 || !hash) {
+      return 0;
+    }
+    const rowH = 11;
+    ctx.font = `700 ${px}px ${FONT_MONO}`;
+    ctx.fillStyle = color;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (!isHexHash(hash)) {
+      ctx.fillText('----', cx, top + rowH / 2, maxW);
+      return rowH;
+    }
+    const rows = Math.min(maxRows, Math.ceil(hash.length / 4));
+    for (let r = 0; r < rows; r += 1) {
+      ctx.fillText(hash.slice(r * 4, r * 4 + 4), cx, top + r * rowH + rowH / 2, maxW);
+    }
+    return rows * rowH;
   }
 
   /**
@@ -260,6 +339,12 @@ export class ScopeRenderer {
 
     if (uiState.paused) {
       pillText = 'PAUSED · HOLD';
+      pillBg = '#3B280B';
+      pillBorder = PALETTE.amber;
+      pillFg = '#FDE68A';
+    } else if (model.rx.gateState === 'DEAUTH' && model.rx.gateWhy === 'credit') {
+      // No alert: the version 2 coverage credit ran out (1 s of audio not verified).
+      pillText = 'DEAUTH · CREDIT OUT: 1 s UNVERIFIED';
       pillBg = '#3B280B';
       pillBorder = PALETTE.amber;
       pillFg = '#FDE68A';
@@ -668,24 +753,28 @@ export class ScopeRenderer {
     const { x, w } = LAYOUT.rightCol;
     const bidStr = model.rx.bid.toUpperCase();
     const isDeauth = model.rx.gateState === 'DEAUTH';
+    // Deauthenticated because the version 2 coverage credit ran out (no tampering
+    // seen): amber instead of the red of a tamper or alert deauthentication.
+    const creditDeauth = isDeauth && model.rx.gateWhy === 'credit';
+    const deauthCol = creditDeauth ? PALETTE.amber : PALETTE.red;
     const realEb = model.isRealEarbudActive();
 
     // --- Top Half: ONE unified Emerald-Teal BROADCAST ASSISTANT · BA box (y=86..584, h=498) ---
     const baY = 86;
     const baH = 498;
-    fillRoundRect(ctx, x, baY, w, baH, 16, PALETTE.cardBg, isDeauth ? PALETTE.red : PALETTE.ba.border, 2.2);
+    fillRoundRect(ctx, x, baY, w, baH, 16, PALETTE.cardBg, isDeauth ? deauthCol : PALETTE.ba.border, 2.2);
 
     // Unified BA header band
-    fillRoundRect(ctx, x + 2, baY + 2, w - 4, 38, 14, isDeauth ? '#45121A' : PALETTE.ba.pcbDark);
+    fillRoundRect(ctx, x + 2, baY + 2, w - 4, 38, 14, isDeauth ? (creditDeauth ? '#3B280B' : '#45121A') : PALETTE.ba.pcbDark);
     ctx.font = `800 15.5px ${FONT_SANS}`;
-    ctx.fillStyle = isDeauth ? '#FCA5A5' : PALETTE.ba.text;
+    ctx.fillStyle = isDeauth ? (creditDeauth ? '#FDE68A' : '#FCA5A5') : PALETTE.ba.text;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText('BROADCAST ASSISTANT · BA', x + 14, baY + 22);
 
     ctx.beginPath();
     ctx.arc(x + w - 18, baY + 21, 5.5, 0, Math.PI * 2);
-    ctx.fillStyle = model.rx.connected ? (isDeauth ? PALETTE.red : PALETTE.green) : PALETTE.slate;
+    ctx.fillStyle = model.rx.connected ? (isDeauth ? deauthCol : PALETTE.green) : PALETTE.slate;
     ctx.fill();
 
     // Embedded compact BA nRF5340 DK PCB inside upper area (y=138..470, h=332)
@@ -705,33 +794,50 @@ export class ScopeRenderer {
 
     // Subtle internal divider inside the same BA box
     const baDivY = baY + 396;
-    ctx.strokeStyle = isDeauth ? '#6E222D' : PALETTE.ba.pcbSubRim;
+    ctx.strokeStyle = isDeauth ? (creditDeauth ? '#6B4A12' : '#6E222D') : PALETTE.ba.pcbSubRim;
     ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.moveTo(x + 16, baDivY);
     ctx.lineTo(x + w - 16, baDivY);
     ctx.stroke();
 
-    // Integrated compact verifier & gate footer inside the unified BA box
+    // Integrated compact verifier & gate footer inside the unified BA box. A
+    // version 2 stream adds a coverage credit row, so its 4 rows sit closer.
+    const showCredit = model.hasCredit();
+    const rowY = showCredit
+      ? [baDivY + 20, baDivY + 42, baDivY + 64, baDivY + 86]
+      : [baDivY + 24, baDivY + 52, null, baDivY + 78];
     const gateOff = !model.rx.gateEnabled;
-    const gateStr = gateOff ? 'OFF' : (isDeauth ? 'DEAUTH (MUTED)' : (model.rx.locked ? 'AUTH OK' : 'WAITING LOCK'));
-    const gateCol = gateOff ? PALETTE.amber : (isDeauth ? PALETTE.red : (model.rx.locked ? PALETTE.green : PALETTE.amber));
+    const gateStr = gateOff
+      ? 'OFF'
+      : (isDeauth ? (creditDeauth ? 'DEAUTH (CREDIT)' : 'DEAUTH (MUTED)') : (model.rx.locked ? 'AUTH OK' : 'WAITING LOCK'));
+    const gateCol = gateOff ? PALETTE.amber : (isDeauth ? deauthCol : (model.rx.locked ? PALETTE.green : PALETTE.amber));
 
     ctx.font = `700 15.5px ${FONT_MONO}`;
     ctx.fillStyle = PALETTE.textMain;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(`ok=${model.rx.okTotal}   tam=${model.rx.tamTotal}`, x + 16, baDivY + 24);
+    ctx.fillText(`ok=${model.rx.okTotal}   tam=${model.rx.tamTotal}`, x + 16, rowY[0]);
 
     ctx.fillStyle = PALETTE.textDim;
-    ctx.fillText('Gate:', x + 16, baDivY + 52);
+    ctx.fillText('Gate:', x + 16, rowY[1]);
     ctx.fillStyle = gateCol;
-    ctx.fillText(gateStr, x + 72, baDivY + 52);
+    ctx.fillText(gateStr, x + 72, rowY[1]);
+
+    if (showCredit) {
+      // Coverage credit: 10 segments, 1 per 100ms of audio that may still play unverified.
+      const credit = model.rx.credit;
+      ctx.fillStyle = PALETTE.textDim;
+      ctx.fillText('Credit', x + 16, rowY[2]);
+      this._drawCreditGauge(ctx, x + 84, rowY[2] - 7, 11, 14, 3, credit);
+      ctx.fillStyle = credit === 0 ? PALETTE.red : creditColor(credit);
+      ctx.fillText(`${credit}/${CREDIT_MAX}`, x + 228, rowY[2]);
+    }
 
     const lastBaStr = model.rx.lastPayC !== null ? `#${model.rx.lastPayC} (${model.rx.lastPayRes || '----'})` : '—';
     ctx.font = `600 13.5px ${FONT_MONO}`;
     ctx.fillStyle = PALETTE.textMuted;
-    ctx.fillText(`LAST BA ${lastBaStr}`, x + 16, baDivY + 78);
+    ctx.fillText(`LAST BA ${lastBaStr}`, x + 16, rowY[3]);
 
     // --- Middle Connector: BAP / BASS CONTROL pill (y=592..676) ---
     const bisPlay = realEb && model.eb.seenTelemetry
@@ -1092,7 +1198,7 @@ export class ScopeRenderer {
     ctx.fillText('NOW', plotX1 - 4, axisY);
   }
 
-  _drawLaneLabel(ctx, y0, y1, title, subtitle, accentColor, bgTint = '#0D1729') {
+  _drawLaneLabel(ctx, y0, y1, title, subtitle, accentColor, bgTint = '#0D1729', versionTag = null) {
     const { x0, plotX0 } = LAYOUT.scope;
     const midY = (y0 + y1) / 2;
 
@@ -1111,12 +1217,179 @@ export class ScopeRenderer {
     ctx.fillStyle = PALETTE.textMuted;
     ctx.fillText(subtitle, x0 + 26, midY + 13);
 
+    if (versionTag) {
+      // Payload version of the stream under the subtitle ("v2 · SHA-256 · 2×100ms"):
+      // lit in the lane's colour for version 2, muted for version 1.
+      const isV2 = versionTag.version === 2;
+      ctx.font = `700 12px ${FONT_MONO}`;
+      const maxTextW = plotX0 - x0 - 26 - 10 - 16;
+      const tw = Math.min(maxTextW, ctx.measureText(versionTag.text).width);
+      const py = midY + 28;
+      fillRoundRect(
+        ctx, x0 + 26, py, tw + 16, 20, 6,
+        isV2 ? 'rgba(7, 13, 24, 0.92)' : 'rgba(7, 13, 24, 0.55)',
+        isV2 ? accentColor : '#3B4B63',
+        isV2 ? 1.6 : 1.2,
+      );
+      ctx.fillStyle = isV2 ? PALETTE.textMain : PALETTE.textMuted;
+      ctx.fillText(versionTag.text, x0 + 34, py + 10.5, tw);
+    }
+
     ctx.strokeStyle = '#1E3150';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(plotX0, y0);
     ctx.lineTo(plotX0, y1);
     ctx.stroke();
+  }
+
+  /**
+   * Coverage credit gauge: CREDIT_MAX segments from (x, y), the first `credit` lit.
+   */
+  _drawCreditGauge(ctx, x, y, segW, segH, gap, credit) {
+    const lit = creditColor(credit);
+    for (let i = 0; i < CREDIT_MAX; i += 1) {
+      const sx = x + i * (segW + gap);
+      if (i < credit) {
+        fillRoundRect(ctx, sx, y, segW, segH, 2, lit);
+      } else {
+        fillRoundRect(
+          ctx, sx, y, segW, segH, 2, 'rgba(15, 23, 42, 0.9)',
+          credit === 0 ? 'rgba(239, 68, 68, 0.8)' : '#33455F', 1,
+        );
+      }
+    }
+  }
+
+  /**
+   * Mark where a stream switched payload version: a dashed line down the lane
+   * with a small "v1" / "v2" flag at its foot.
+   */
+  _drawVersionMark(ctx, x, yTop, yFlag, version, color) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, yTop);
+    ctx.lineTo(x, yFlag);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const label = `v${version}`;
+    ctx.font = `800 11px ${FONT_MONO}`;
+    const lw = ctx.measureText(label).width + 10;
+    fillRoundRect(ctx, x, yFlag, lw, 14, 3, '#0B1324', color, 1.3);
+    ctx.fillStyle = PALETTE.textMain;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x + 5, yFlag + 7.5);
+    ctx.restore();
+  }
+
+  /**
+   * Version 2 payload on lane T2: 2 windows of 100ms per BIS (1 row per BIS),
+   * each cell showing its signed hash as rows of 4 hex digits, all 16 digits
+   * when the cell is tall enough.
+   */
+  _drawPaHashCells(ctx, blk, bx0, top, bw, h, textCol, isFault) {
+    const { rows, cols } = cellGrid(blk.hashes.length, blk.numBis, blk.n);
+    const pad = 2.5;
+    const cellW = (bw - pad * 2) / cols;
+    const cellH = (h - pad * 2) / rows;
+    const rowH = 11;
+    const maxRows = Math.floor((cellH - 5) / rowH);
+    for (let r = 0; r < rows; r += 1) {
+      for (let c = 0; c < cols; c += 1) {
+        const hash = blk.hashes[r * cols + c];
+        const cx0 = bx0 + pad + c * cellW;
+        const cy0 = top + pad + r * cellH;
+        fillRoundRect(
+          ctx, cx0 + 0.75, cy0 + 0.75, cellW - 1.5, cellH - 1.5, 3,
+          isFault ? 'rgba(40, 8, 12, 0.6)' : 'rgba(7, 16, 40, 0.62)',
+        );
+        if (cellW >= 18 && maxRows >= 1 && hash) {
+          const shown = isHexHash(hash) ? Math.min(maxRows, Math.ceil(hash.length / 4)) : 1;
+          this._drawHashRows(
+            ctx, hash, cx0 + cellW / 2, cy0 + (cellH - shown * rowH) / 2, cellW - 4, maxRows, textCol,
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Version 2 payload on lane A1: 2 windows of 100ms per BIS (1 row per BIS).
+   * Each cell is coloured by its result and shows, top to bottom, the result
+   * letter, the signed PA hash, "=" or "≠", and the BA hash of the received
+   * audio (the first 8 digits of each as 2 rows of 4; fewer when rows are short).
+   */
+  _drawVerifyCellsV2(ctx, blk, bx0, top, bw, h) {
+    const res = blk.res || 'OO';
+    const { rows, cols } = cellGrid(res.length, blk.numBis, blk.n);
+    const cellW = bw / cols;
+    const cellH = (h - 4) / rows;
+    const gapY = rows > 1 ? 1.5 : 0;
+    // Signed hashes as the assistant logged them, else from the paired TX payload.
+    const signed = blk.paHashes.length > 0 ? blk.paHashes : (blk.txBlock ? blk.txBlock.hashes : []);
+    const letterH = 16;
+    const rowH = 11;
+    const signH = 9;
+
+    for (let r = 0; r < rows; r += 1) {
+      for (let c = 0; c < cols; c += 1) {
+        const i = r * cols + c;
+        const ch = res[i];
+        const sx = bx0 + c * cellW + 1;
+        const sw = Math.max(3, cellW - 2);
+        const sy = top + 2 + r * cellH + gapY / 2;
+        const sh = cellH - gapY;
+        fillRoundRect(ctx, sx, sy, sw, sh, 4, sliceColor(ch));
+        if (sw < 11 || sh < 12) {
+          continue;
+        }
+
+        const pa = signed[i];
+        const ba = blk.rxHashes[i];
+        const showPa = isHexHash(pa) && sw >= 18 && this._hashFontSize(ctx, sw - 3) > 0;
+        const showBa = showPa && ba !== undefined;
+        // Rows of 4 digits per hash that fit under the letter: 2, 1 or none.
+        let hashRows = 0;
+        let withBa = showBa;
+        if (showPa) {
+          if (showBa && letterH + 2 * rowH + signH + 2 * rowH <= sh - 6) hashRows = 2;
+          else if (showBa && letterH + rowH + signH + rowH <= sh - 6) hashRows = 1;
+          else if (letterH + 2 * rowH <= sh - 6 && !showBa) hashRows = 2;
+          else if (letterH + rowH <= sh - 6) {
+            hashRows = 1;
+            withBa = false;
+          }
+        }
+        const total = letterH + hashRows * rowH + (hashRows > 0 && withBa ? signH + hashRows * rowH : 0);
+        let y = hashRows > 0 ? sy + (sh - total) / 2 : sy + sh / 2 - letterH / 2;
+
+        ctx.font = `800 14px ${FONT_MONO}`;
+        ctx.fillStyle = '#07101B';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(ch, sx + sw / 2, y + letterH / 2 + 1);
+        y += letterH;
+        if (hashRows === 0) {
+          continue;
+        }
+        this._drawHashRows(ctx, pa, sx + sw / 2, y, sw - 3, hashRows, '#07101B');
+        y += hashRows * rowH;
+        if (withBa) {
+          const cmp = compareHashes(pa, ba);
+          if (cmp === 'match' || cmp === 'differ') {
+            ctx.font = `800 10px ${FONT_MONO}`;
+            ctx.fillStyle = '#07101B';
+            ctx.fillText(cmp === 'match' ? '=' : '≠', sx + sw / 2, y + signH / 2);
+          }
+          y += signH;
+          this._drawHashRows(ctx, isMissingHash(ba) ? '----' : ba, sx + sw / 2, y, sw - 3, hashRows, '#07101B');
+        }
+      }
+    }
   }
 
   _drawTxScope(ctx, model, nowMs) {
@@ -1143,7 +1416,10 @@ export class ScopeRenderer {
     this._drawGraticule(ctx, lane1Y0, lane2Y1, y0 + headerH / 2 + 1, PALETTE.tx.accent);
 
     this._drawLaneLabel(ctx, lane1Y0, lane1Y1, 'T1 · AUDIO', 'LC3 + Faults', PALETTE.green);
-    this._drawLaneLabel(ctx, lane2Y0, lane2Y1, 'T2 · PA', 'Signed Hashes', PALETTE.tx.accent);
+    this._drawLaneLabel(
+      ctx, lane2Y0, lane2Y1, 'T2 · PA', 'Signed Hashes', PALETTE.tx.accent, undefined,
+      model.getVersionTag('tx'),
+    );
 
     ctx.strokeStyle = '#1D3254';
     ctx.lineWidth = 1.5;
@@ -1207,10 +1483,13 @@ export class ScopeRenderer {
       const sx0 = Math.max(plotX0, this.timeToX(sp.startT, nowMs));
       const sx1 = Math.min(plotX1, this.timeToX(endT, nowMs));
       const sw = Math.max(12, sx1 - sx0);
-      const col = faultColor(sp.kind);
-      fillRoundRect(ctx, sx0, bandY - 4, sw, bandH + 8, 8, `${col}F2`, '#FFFFFF', 2);
+      // A version 2 event that the assistant still verifies (`exp=ok`) is no fault
+      // to it: drawn in neutral slate instead of a fault colour.
+      const benign = sp.expect === 'ok';
+      const col = benign ? '#334155' : faultColor(sp.kind);
+      fillRoundRect(ctx, sx0, bandY - 4, sw, bandH + 8, 8, `${col}F2`, benign ? '#94A3B8' : '#FFFFFF', 2);
 
-      const lbl = faultLabel(sp.kind);
+      const lbl = benign ? `${faultLabel(sp.kind).replace(/^FAULT: /, '')} · OK` : faultLabel(sp.kind);
       ctx.font = `800 15px ${FONT_MONO}`;
       const lw = ctx.measureText(lbl).width;
       if (sw >= lw + 16) {
@@ -1252,6 +1531,19 @@ export class ScopeRenderer {
       fillRoundRect(ctx, bx0, paTop, bw, paH, 6, fill, stroke, blk.isReplay ? 2.2 : 1.5);
 
       const showLabel = blk.isReplay || blk.isFault || (blk.c % 5 === 0);
+      if (blk.v === 2 && !blk.isReplay && blk.hashes.length > 0) {
+        // Version 2: 2 windows of 100ms per BIS with their signed hashes; the
+        // counter label sits above the block.
+        this._drawPaHashCells(ctx, blk, bx0, paTop, bw, paH, textCol, blk.isFault);
+        if (showLabel && bw >= 34) {
+          ctx.font = `700 12px ${FONT_MONO}`;
+          ctx.fillStyle = blk.isFault ? '#FCA5A5' : PALETTE.tx.text;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`#${blk.c}`, bx0 + bw / 2, paTop - 8);
+        }
+        return;
+      }
       if (showLabel && bw >= 34) {
         ctx.font = `700 14px ${FONT_MONO}`;
         ctx.fillStyle = textCol;
@@ -1271,6 +1563,12 @@ export class ScopeRenderer {
     }
     for (const blk of model.tx.paBlocks) {
       if (blk.isReplay || blk.isFault) drawPaBlock(blk);
+    }
+
+    // Where the broadcaster switched payload version (`abisa proto 1|2`)
+    for (const mk of model.tx.protoMarks) {
+      if (mk.t < nowMs - WINDOW_MS || mk.t > nowMs) continue;
+      this._drawVersionMark(ctx, this.timeToX(mk.t, nowMs), lane2Y0 + 3, paTop + paH + 3, mk.v, PALETTE.tx.accent);
     }
 
     // Amber PA FROZEN (NOWR) banner during freeze
@@ -1293,6 +1591,7 @@ export class ScopeRenderer {
 
     // Live TX hex hash footer
     const footY = lane2Y1 - 18;
+    const footW = plotX1 - plotX0 - 24;
     ctx.font = `700 15px ${FONT_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
@@ -1306,7 +1605,10 @@ export class ScopeRenderer {
       } else if (model.tx.lastHashes.length > 0) {
         ctx.fillStyle = PALETTE.tx.text;
         const extra = model.tx.lastHashes.length > 4 ? `  (+${model.tx.lastHashes.length - 4})` : '';
-        ctx.fillText(`TX PA #${model.tx.lastCounter}: ${model.tx.lastHashes.slice(0, 4).join('  ')}${extra}`, plotX0 + 12, footY);
+        ctx.fillText(
+          `TX PA #${model.tx.lastCounter}: ${model.tx.lastHashes.slice(0, 4).join('  ')}${extra}`,
+          plotX0 + 12, footY, footW,
+        );
       }
     }
 
@@ -1382,7 +1684,10 @@ export class ScopeRenderer {
 
     // Lane labels in vertical order
     const ebSub = model.isRealEarbudActive() ? 'Earbud Audio (EB)' : 'Earbud Audio';
-    this._drawLaneLabel(ctx, a1Y0, a1Y1, 'A1 · VERIFY', 'PA vs BA Hash', PALETTE.green);
+    this._drawLaneLabel(
+      ctx, a1Y0, a1Y1, 'A1 · VERIFY', 'PA vs BA Hash', PALETTE.green, undefined,
+      model.getVersionTag('rx'),
+    );
     this._drawLaneLabel(ctx, a2Y0, a2Y1, 'A2 · RAW AUDIO', 'Raw Audio', PALETTE.rawWave);
     this._drawLaneLabel(ctx, a3Y0, a3Y1, 'A3 · GATE', 'BASS Earbud Gate', PALETTE.ba.accent);
     this._drawLaneLabel(ctx, a4Y0, a4Y1, 'A4 · EARBUD', ebSub, PALETTE.cyanWave, '#0A1C2B');
@@ -1451,6 +1756,12 @@ export class ScopeRenderer {
 
       fillRoundRect(ctx, bx0, blkY, bw, blkH, 6, '#0B1324', blk.isAlert ? '#FDBA74' : '#1E293B', blk.isAlert ? 2 : 1);
 
+      if (blk.v === 2) {
+        // Version 2: 2 windows of 100ms per BIS, with result letter and hashes.
+        this._drawVerifyCellsV2(ctx, blk, bx0, blkY, bw, blkH);
+        return;
+      }
+
       for (let i = 0; i < n; i += 1) {
         const ch = res[i];
         const sx = bx0 + i * sliceW + 1;
@@ -1474,6 +1785,12 @@ export class ScopeRenderer {
     }
     for (const blk of visibleBlocks) {
       if (blk.isAlert) drawBlock(blk);
+    }
+
+    // Where the stream switched payload version (`A INF kind=version`)
+    for (const mk of model.rx.versionMarks) {
+      if (mk.t < nowMs - WINDOW_MS || mk.t > nowMs) continue;
+      this._drawVersionMark(ctx, this.timeToX(mk.t, nowMs), y0 + 30, blkY + blkH + 2, mk.v, PALETTE.ba.accent);
     }
 
     // Non-overlapping #counter labels (>= 76 px spacing, prioritizing alert & tamper labels).
@@ -1506,6 +1823,7 @@ export class ScopeRenderer {
     }
 
     // Live hash comparison / alert footer
+    const footW = plotX1 - plotX0 - 24;
     ctx.font = `700 15px ${FONT_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
@@ -1563,13 +1881,13 @@ export class ScopeRenderer {
         const winTag = startIdx > 0 ? ` [w${startIdx}]` : '';
         if (allMissing || !baPair) {
           ctx.fillStyle = '#FCA5A5';
-          ctx.fillText(`PA #${model.rx.lastPayC}${winTag}: ${paPair}   ·   NO MATCH (${res || 'XXXX'})`, plotX0 + 12, footY);
+          ctx.fillText(`PA #${model.rx.lastPayC}${winTag}: ${paPair}   ·   NO MATCH (${res || 'XXXX'})`, plotX0 + 12, footY, footW);
         } else if (allOk) {
           ctx.fillStyle = PALETTE.ba.text;
-          ctx.fillText(`PA #${model.rx.lastPayC}: ${paPair}   =   BA: ${baPair}`, plotX0 + 12, footY);
+          ctx.fillText(`PA #${model.rx.lastPayC}: ${paPair}   =   BA: ${baPair}`, plotX0 + 12, footY, footW);
         } else {
           ctx.fillStyle = '#FCA5A5';
-          ctx.fillText(`PA #${model.rx.lastPayC}${winTag}: ${paPair}   ≠   BA: ${baPair}  (${res})`, plotX0 + 12, footY);
+          ctx.fillText(`PA #${model.rx.lastPayC}${winTag}: ${paPair}   ≠   BA: ${baPair}  (${res})`, plotX0 + 12, footY, footW);
         }
       } else {
         ctx.fillStyle = allOk ? PALETTE.ba.text : '#FCA5A5';
@@ -1601,9 +1919,11 @@ export class ScopeRenderer {
 
     const history = model.rx.gateHistory;
     let initState = model.rx.gateState;
+    let initWhy = model.rx.gateWhy;
     for (let i = history.length - 1; i >= 0; i -= 1) {
       if (history[i].t <= startT) {
         initState = history[i].state;
+        initWhy = history[i].why || '';
         break;
       }
     }
@@ -1612,19 +1932,31 @@ export class ScopeRenderer {
     const segs = [];
     let curT = startT;
     let curState = initState;
+    let curWhy = initWhy;
     for (const ev of events) {
-      segs.push({ t0: curT, t1: ev.t, state: curState });
+      segs.push({ t0: curT, t1: ev.t, state: curState, why: curWhy });
       curT = ev.t;
       curState = ev.state;
+      curWhy = ev.why || '';
     }
-    segs.push({ t0: curT, t1: nowMs, state: curState });
+    segs.push({ t0: curT, t1: nowMs, state: curState, why: curWhy });
+
+    // A low segment is red after a tamper or alert, and amber when the version 2
+    // coverage credit ran out (nothing was found wrong; the audio went unverified).
+    const lowIsCredit = (seg) => seg.state !== 'AUTH' && seg.why === 'credit';
 
     for (const seg of segs) {
       const sx0 = this.timeToX(seg.t0, nowMs);
       const sx1 = this.timeToX(seg.t1, nowMs);
-      ctx.fillStyle = seg.state === 'AUTH' ? 'rgba(16, 185, 129, 0.17)' : 'rgba(239, 68, 68, 0.22)';
+      ctx.fillStyle = seg.state === 'AUTH'
+        ? 'rgba(16, 185, 129, 0.17)'
+        : (lowIsCredit(seg) ? 'rgba(245, 158, 11, 0.20)' : 'rgba(239, 68, 68, 0.22)');
       ctx.fillRect(sx0, highY, sx1 - sx0, lowY - highY);
     }
+
+    // Version 2 coverage credit over time, between the 2 gate levels: full at the
+    // top, and at the bottom when it runs out and the gate drops.
+    this._drawCreditTrace(ctx, model, nowMs, highY + 7, lowY - 5);
 
     ctx.lineWidth = 3.5;
     ctx.lineJoin = 'miter';
@@ -1633,7 +1965,8 @@ export class ScopeRenderer {
       const sx0 = this.timeToX(seg.t0, nowMs);
       const sx1 = this.timeToX(seg.t1, nowMs);
       const sy = seg.state === 'AUTH' ? highY : lowY;
-      ctx.strokeStyle = seg.state === 'AUTH' ? PALETTE.ba.accent : PALETTE.red;
+      const lowCol = lowIsCredit(seg) ? PALETTE.amber : PALETTE.red;
+      ctx.strokeStyle = seg.state === 'AUTH' ? PALETTE.ba.accent : lowCol;
       ctx.beginPath();
       ctx.moveTo(sx0, sy);
       ctx.lineTo(sx1, sy);
@@ -1642,7 +1975,7 @@ export class ScopeRenderer {
       if (i > 0) {
         const prevSy = segs[i - 1].state === 'AUTH' ? highY : lowY;
         if (prevSy !== sy) {
-          ctx.strokeStyle = sy === lowY ? PALETTE.red : PALETTE.ba.accent;
+          ctx.strokeStyle = sy === lowY ? lowCol : PALETTE.ba.accent;
           ctx.beginPath();
           ctx.moveTo(sx0, prevSy);
           ctx.lineTo(sx0, sy);
@@ -1652,42 +1985,126 @@ export class ScopeRenderer {
     }
 
     let lastLabelX = -1e9;
+    let lastLabelGap = 105;
     ctx.font = `800 13px ${FONT_MONO}`;
     ctx.textBaseline = 'middle';
     for (const ev of events) {
       if (!ev.label) continue;
       const ex = this.timeToX(ev.t, nowMs);
-      if (ex - lastLabelX < 105) continue;
+      if (ex - lastLabelX < lastLabelGap) continue;
       lastLabelX = ex;
       const isDeauth = ev.state === 'DEAUTH';
+      const isCredit = isDeauth && ev.why === 'credit';
       const lw = ctx.measureText(ev.label).width + 16;
+      // The longer "DEAUTH · CREDIT" badge keeps the next label clear of itself.
+      lastLabelGap = Math.max(105, ev.label === 'DEAUTH · CREDIT' ? lw + 14 : 0);
       const padX = Math.min(plotX1 - lw - 12, Math.max(plotX0 + 8, ex + 8));
       const badgeY = isDeauth ? lowY - 22 : highY + 18;
       fillRoundRect(
         ctx, padX, badgeY - 11, lw, 22, 6,
-        isDeauth ? '#45121A' : '#0B352B',
-        isDeauth ? PALETTE.red : PALETTE.ba.accent,
+        isDeauth ? (isCredit ? '#3B280B' : '#45121A') : '#0B352B',
+        isDeauth ? (isCredit ? PALETTE.amber : PALETTE.red) : PALETTE.ba.accent,
         1.5,
       );
-      ctx.fillStyle = isDeauth ? '#FECACA' : '#D1FAE5';
+      ctx.fillStyle = isDeauth ? (isCredit ? '#FDE68A' : '#FECACA') : '#D1FAE5';
       ctx.textAlign = 'left';
       ctx.fillText(ev.label, padX + 8, badgeY + 1);
     }
 
     const gateOff = !model.rx.gateEnabled;
     const isAuth = model.rx.gateState === 'AUTH';
+    const creditLow = !isAuth && model.rx.gateWhy === 'credit';
     const stateText = gateOff ? 'GATE OFF' : (isAuth ? 'HIGH · AUTH' : 'LOW · MUTED');
     ctx.font = `800 14px ${FONT_MONO}`;
     const sw = ctx.measureText(stateText).width + 20;
     fillRoundRect(
       ctx, plotX1 - sw - 12, y0 + 8, sw, 26, 7,
-      gateOff ? 'rgba(59, 40, 11, 0.92)' : (isAuth ? 'rgba(11, 53, 43, 0.92)' : 'rgba(69, 18, 26, 0.92)'),
-      gateOff ? PALETTE.amber : (isAuth ? PALETTE.ba.border : PALETTE.red),
+      gateOff || creditLow ? 'rgba(59, 40, 11, 0.92)' : (isAuth ? 'rgba(11, 53, 43, 0.92)' : 'rgba(69, 18, 26, 0.92)'),
+      gateOff || creditLow ? PALETTE.amber : (isAuth ? PALETTE.ba.border : PALETTE.red),
       1.5,
     );
-    ctx.fillStyle = gateOff ? '#FDE68A' : (isAuth ? PALETTE.ba.text : '#FCA5A5');
+    ctx.fillStyle = gateOff || creditLow ? '#FDE68A' : (isAuth ? PALETTE.ba.text : '#FCA5A5');
     ctx.textAlign = 'center';
     ctx.fillText(stateText, plotX1 - sw / 2 - 12, y0 + 22);
+
+    // Version 2 only: the coverage credit now, left of the gate state.
+    if (model.hasCredit()) {
+      const credit = model.rx.credit;
+      ctx.font = `800 13px ${FONT_MONO}`;
+      const labelW = ctx.measureText('CREDIT').width;
+      const valueW = ctx.measureText(`${CREDIT_MAX}/${CREDIT_MAX}`).width;
+      const segW = 5;
+      const segGap = 2;
+      const gaugeW = CREDIT_MAX * segW + (CREDIT_MAX - 1) * segGap;
+      const pw = 10 + labelW + 8 + gaugeW + 8 + valueW + 10;
+      const px = plotX1 - sw - 12 - 8 - pw;
+      fillRoundRect(
+        ctx, px, y0 + 8, pw, 26, 7, 'rgba(11, 22, 38, 0.92)',
+        credit === 0 ? PALETTE.red : PALETTE.credit, 1.5,
+      );
+      ctx.fillStyle = '#FDE68A';
+      ctx.textAlign = 'left';
+      ctx.fillText('CREDIT', px + 10, y0 + 22);
+      this._drawCreditGauge(ctx, px + 10 + labelW + 8, y0 + 15, segW, 12, segGap, credit);
+      ctx.fillStyle = credit === 0 ? '#FCA5A5' : creditColor(credit);
+      ctx.textAlign = 'right';
+      ctx.fillText(`${credit}/${CREDIT_MAX}`, px + pw - 10, y0 + 22);
+    }
+  }
+
+  /**
+   * Step plot of the version 2 coverage credit (0..CREDIT_MAX) across the visible
+   * window: `yFull` is the level of a full credit, `yEmpty` of none. Drawn only
+   * where the credit is known; a version 1 stream has none.
+   */
+  _drawCreditTrace(ctx, model, nowMs, yFull, yEmpty) {
+    const track = model.rx.creditTrack;
+    if (track.length === 0) {
+      return;
+    }
+    const startT = nowMs - WINDOW_MS;
+    const yOf = (v) => yEmpty - (v / CREDIT_MAX) * (yEmpty - yFull);
+    let first = 0;
+    for (let i = track.length - 1; i >= 0; i -= 1) {
+      if (track[i].t <= startT) {
+        first = i;
+        break;
+      }
+    }
+
+    ctx.save();
+    ctx.lineJoin = 'miter';
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#FCD34D';
+    ctx.fillStyle = 'rgba(251, 191, 36, 0.07)';
+    let open = false;
+    ctx.beginPath();
+    for (let i = first; i < track.length; i += 1) {
+      const step = track[i];
+      if (step.t > nowMs) {
+        break;
+      }
+      const next = i + 1 < track.length ? track[i + 1] : null;
+      const t0 = Math.max(step.t, startT);
+      const t1 = next ? Math.min(next.t, nowMs) : nowMs;
+      if (step.v === null || t1 <= t0) {
+        if (step.v === null) open = false;
+        continue;
+      }
+      const sx0 = this.timeToX(t0, nowMs);
+      const sx1 = this.timeToX(t1, nowMs);
+      const sy = yOf(step.v);
+      ctx.fillRect(sx0, sy, sx1 - sx0, yEmpty - sy);
+      if (open) {
+        ctx.lineTo(sx0, sy);
+      } else {
+        ctx.moveTo(sx0, sy);
+        open = true;
+      }
+      ctx.lineTo(sx1, sy);
+    }
+    ctx.stroke();
+    ctx.restore();
   }
 
   /**
@@ -1862,6 +2279,28 @@ export class ScopeRenderer {
       ctx.fillText(ai.label, cx + 28, midY + 1);
 
       cx += 28 + ctx.measureText(ai.label).width + 26;
+    }
+
+    // Version 2 only: the coverage credit steps plotted on lane A3
+    if (model.hasCredit()) {
+      ctx.strokeStyle = '#FCD34D';
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'miter';
+      ctx.beginPath();
+      ctx.moveTo(cx, midY - 9);
+      ctx.lineTo(cx + 7, midY - 9);
+      ctx.lineTo(cx + 7, midY);
+      ctx.lineTo(cx + 14, midY);
+      ctx.lineTo(cx + 14, midY + 9);
+      ctx.lineTo(cx + 21, midY + 9);
+      ctx.stroke();
+
+      ctx.font = `700 17px ${FONT_SANS}`;
+      ctx.fillStyle = PALETTE.textMain;
+      ctx.textAlign = 'left';
+      ctx.fillText('Credit', cx + 30, midY + 1);
+
+      cx += 30 + ctx.measureText('Credit').width + 26;
     }
 
     const rightInfo = uiState.presentationMode

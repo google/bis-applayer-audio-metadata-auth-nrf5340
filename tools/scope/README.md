@@ -21,28 +21,31 @@ firmware and needs no extra Python packages, native audio drivers, or SEGGER J-L
   - **`T1 · AUDIO`** — LC3 16 kHz mono stream and live fault overlays (`ALTER45`, `REPLAY`,
     `FREEZE`).
 
-  - **`T2 · PA`** — Signed Periodic Advertising payloads (`200ms` blocks, hex hash footer, freeze
-    banner).
+  - **`T2 · PA`** — Signed Periodic Advertising payloads (`200ms` blocks with live version tag:
+    `v2 · SHA-256 · 2×100ms` 16-hex hashes or `v1 · CMAC · 4×50ms` 8-hex hashes; dashed `v1`/`v2`
+    switch marker; freeze banner).
 
 - **Bottom Scope (`BA SCOPE · VERIFIER + GATE`):**
 
   1. **`A1 · VERIFY`** — `PA vs BA Hash` (`O` OK, `X` Tamper, `E` Payload alert, `F` Frozen, gray
-     can't-verify cells `L`/`S`/`G`/`N`/`A`/`U`/`P`/`B`, `#counter` labels, and live hex hash
-     comparison). `E` and `F` are Dual-Scope visual aliases for `A ALR` payload-level alerts; raw
-     firmware `A PAY res=` emits `O X L S G N A U P B` (`docs/log_format.md`).
+     can't-verify cells `L`/`S`/`G`/`N`/`A`/`U`/`P`/`B`, `#counter` labels, live version tag, and
+     live hex hash comparison: 2×`100ms` 16-hex cells per BIS in v2, 4×`50ms` 8-hex cells in v1).
+     `E` and `F` are Dual-Scope visual aliases for `A ALR` payload-level alerts; raw firmware
+     `A PAY res=` emits `O X L S G N A U P B` (`docs/log_format.md`).
 
   2. **`A2 · RAW AUDIO`** — Raw received LC3 audio (`Right` channel of `"abisa assistant audio"`).
 
   3. **`A3 · GATE`** — `BASS Earbud Gate` (`HIGH · AUTH` / `LOW · MUTED`, `DEAUTH`,
-     `RE-AUTH (3/3)`).
+     `RE-AUTH (3/3)`). On a v2 stream, also plots the 10-window (`1 s`) coverage credit line and
+     distinguishes amber `DEAUTH (CREDIT)` (`why=credit`) from red tamper/alert deauthentications.
 
   4. **`A4 · EARBUD`** — Cyan `Earbud Audio` (`GATED · MUTED` overlay on deauthentication). Driven
      by the 3rd Earbud Emulator DK when connected, or by the BA-emulated earbud in 2-DK mode.
 
 - **Right Column (Split):**
 
-  - **Top:** Emerald-teal **Broadcast Assistant (`BA`)** DK card, live LEDs (`L1`–`L4`), and
-    verifier readout (`BA` bracket → `A1`–`A3`).
+  - **Top:** Emerald-teal **Broadcast Assistant (`BA`)** DK card, live LEDs (`L1`–`L4`), verifier
+    readout, and (on v2 streams) the 10-segment coverage credit gauge (`BA` bracket → `A1`–`A3`).
 
   - **Middle:** **`BAP / BASS CONTROL`** pill (`BIS_Sync = 1 · PLAY` / `BIS_Sync = 0 · MUTE`).
 
@@ -145,8 +148,9 @@ mixing Left (Earbud) and Right (Raw Audio) in 2-DK mode. If you see a **MONO WAR
 | :--- | :--- |
 | **DK ↔ DK / Assistant-Only** | Toggle in top-left. Use **Assistant-Only** when verifying another ABISA broadcaster without a TX DK. |
 | **Optional 3rd Earbud DK (`EB`)** | Click **Connect Earbud** anytime (or preview with `?demo=3dk`). Unplugging or running without it uses BA-emulated earbud mode. |
-| **Demo Simulator** | Click **Demo Sim** to try the 60 fps scope and fault buttons without hardware (check **Auto-Cycle** for a loop). |
-| **Offline Log Replay** | Click **Load Logs** and pick 1, 2, or 3 saved TX (`T`), Assistant (`A` or legacy `R`), and Earbud (`E`) `.log` files. |
+| **Demo Simulator** | Click **Demo Sim** to try the 60 fps scope and fault buttons without hardware (defaults to v2; pass `?proto=1` for v1, `?demo=showcase` or check **Auto-Cycle** to loop Alter45, Replay, Freeze, and v2 signing outage). |
+| **Offline Log Replay** | Click **Load Logs** and pick 1, 2, or 3 saved TX (`T`), Assistant (`A` or legacy `R`), and Earbud (`E`) `.log` files (supports v1, v2, and live `abisa proto 1\|2` switches, unwrapping 8-bit v2 counters and pairing logs by `(version, Timestamp, Counter)`). |
+| **Payload Version & PA** | Bottom TX dock selects **Proto** (`v2 (SHA-256)` / `v1 (CMAC)` → `abisa proto 1\|2`), **PA** (`50ms`, `100ms`, `110ms`, `200ms`), **Signal**, and **Hash** (`abisa hash on\|off`). |
 | **Interactive Faults** | Bottom bar or keys: **`1`** `Alter45 3s`, **`2`** `Replay` (5 payloads), **`3`** `Freeze 6s`, **`0`** `Clear`. |
 | **Pause / Presentation** | **`Space`** pauses/resumes; **`F`** (or **Full**) toggles clean 16:9 fullscreen (`Esc` to exit). |
 | **Record WebM** | Click **● Rec** to record the 1920×1080 scope canvas (plus live stereo audio if active) to `.webm`. |

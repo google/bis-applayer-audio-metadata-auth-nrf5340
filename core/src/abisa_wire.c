@@ -28,12 +28,17 @@ static bool zero_filled(const uint8_t *p, size_t len)
 	return true;
 }
 
-/* A placeholder has the size of some payload: 82 + 4k octets, 1 <= k <= 43. */
+/*
+ * A placeholder has the size of some payload: 82 + 4k octets, 1 <= k <= 43.
+ * That is every version 1 size, and it includes every version 2 size
+ * (82 + 8k octets, 1 <= k <= 21), so one rule serves both versions.
+ */
 static bool placeholder_size(size_t total)
 {
-	size_t min = ABISA_AD_SIZE(1, 1);
+	size_t min = ABISA_V1_AD_SIZE(1, 1);
 
-	return total >= min && total <= ABISA_MAX_AD_SIZE && (total - min) % ABISA_HASH_LEN == 0;
+	return total >= min && total <= ABISA_MAX_AD_SIZE &&
+	       (total - min) % ABISA_V1_HASH_LEN == 0;
 }
 
 /*
@@ -104,7 +109,8 @@ enum abisa_wire_result abisa_wire_find(const uint8_t *pa, size_t pa_len, size_t 
 }
 
 /*
- * Validate AD length, Company ID, version, and B x N hash bounds, then unpack
+ * Validate AD length, Company ID, version (1 or 2), version 2's reserved
+ * octet, and the B x N hash bounds and AD size of that version, then unpack
  * header fields and copy the raw AD octets into out.
  */
 enum abisa_wire_result abisa_wire_parse(const uint8_t *ad, size_t ad_len,
@@ -126,27 +132,33 @@ enum abisa_wire_result abisa_wire_parse(const uint8_t *ad, size_t ad_len,
 	if ((size_t)ad[ABISA_OFF_LEN] + 1 != ad_len || ad_len <= ABISA_OFF_VERSION) {
 		return ABISA_WIRE_MALFORMED_LENGTH;
 	}
-	if (ad[ABISA_OFF_VERSION] != ABISA_VERSION) {
+	const uint8_t version = ad[ABISA_OFF_VERSION];
+
+	if (!abisa_version_supported(version)) {
 		return ABISA_WIRE_UNSUPPORTED_VERSION;
 	}
 	if (ad_len < ABISA_OFF_HASHES) {
 		return ABISA_WIRE_MALFORMED_LENGTH;
 	}
+	if (version == ABISA_VERSION_2 && ad[ABISA_OFF_V2_RESERVED] != 0) {
+		return ABISA_WIRE_MALFORMED_RESERVED;
+	}
 	uint8_t b = ad[ABISA_OFF_NUM_BIS];
 	uint8_t n = ad[ABISA_OFF_NUM_HASH];
 
-	if (b == 0 || n == 0 || (unsigned int)b * n > ABISA_MAX_HASHES) {
+	if (b == 0 || n == 0 || (unsigned int)b * n > abisa_max_hashes(version)) {
 		return ABISA_WIRE_MALFORMED_COUNTS;
 	}
-	if (ad_len != ABISA_AD_SIZE(b, n)) {
+	if (ad_len != abisa_ad_size(version, b, n)) {
 		return ABISA_WIRE_MALFORMED_LENGTH;
 	}
 	memcpy(out->ad, ad, ad_len);
 	out->ad_len = (uint16_t)ad_len;
-	out->version = ad[ABISA_OFF_VERSION];
+	out->f.version = version;
 	out->f.broadcast_id = abisa_get_le24(&ad[ABISA_OFF_BCAST_ID]);
 	out->f.timestamp = abisa_get_le32(&ad[ABISA_OFF_TIMESTAMP]);
-	out->f.counter = abisa_get_le16(&ad[ABISA_OFF_COUNTER]);
+	out->f.counter = version == ABISA_VERSION_2 ? ad[ABISA_OFF_COUNTER]
+						    : abisa_get_le16(&ad[ABISA_OFF_COUNTER]);
 	out->f.lag_field = abisa_get_le16(&ad[ABISA_OFF_LAG]);
 	out->f.num_bis = b;
 	out->f.hashes_per_bis = n;
@@ -157,12 +169,12 @@ enum abisa_wire_result abisa_wire_parse(const uint8_t *ad, size_t ad_len,
 size_t abisa_wire_encode(const struct abisa_fields *f, const uint8_t *hashes, uint8_t *out,
 			size_t out_size)
 {
-	if (f->num_bis == 0 || f->hashes_per_bis == 0 ||
-	    (unsigned int)f->num_bis * f->hashes_per_bis > ABISA_MAX_HASHES) {
+	if (!abisa_version_supported(f->version) || f->num_bis == 0 || f->hashes_per_bis == 0 ||
+	    (unsigned int)f->num_bis * f->hashes_per_bis > abisa_max_hashes(f->version)) {
 		return 0;
 	}
-	size_t size = ABISA_AD_SIZE(f->num_bis, f->hashes_per_bis);
-	size_t nh = (size_t)f->num_bis * f->hashes_per_bis;
+	size_t size = abisa_ad_size(f->version, f->num_bis, f->hashes_per_bis);
+	size_t hash_octets = (size_t)f->num_bis * f->hashes_per_bis * abisa_hash_len(f->version);
 
 	if (out_size < size) {
 		return 0;
@@ -170,27 +182,32 @@ size_t abisa_wire_encode(const struct abisa_fields *f, const uint8_t *hashes, ui
 	out[ABISA_OFF_LEN] = (uint8_t)(size - 1);
 	out[ABISA_OFF_TYPE] = ABISA_AD_TYPE_MSD;
 	abisa_put_le16(&out[ABISA_OFF_COMPANY], ABISA_COMPANY_ID);
-	out[ABISA_OFF_VERSION] = ABISA_VERSION;
+	out[ABISA_OFF_VERSION] = f->version;
 	abisa_put_le24(&out[ABISA_OFF_BCAST_ID], f->broadcast_id & 0xFFFFFFu);
 	abisa_put_le32(&out[ABISA_OFF_TIMESTAMP], f->timestamp);
-	abisa_put_le16(&out[ABISA_OFF_COUNTER], f->counter);
+	if (f->version == ABISA_VERSION_2) {
+		out[ABISA_OFF_COUNTER] = (uint8_t)f->counter;
+		out[ABISA_OFF_V2_RESERVED] = 0;
+	} else {
+		abisa_put_le16(&out[ABISA_OFF_COUNTER], f->counter);
+	}
 	abisa_put_le16(&out[ABISA_OFF_LAG], f->lag_field);
 	out[ABISA_OFF_NUM_BIS] = f->num_bis;
 	out[ABISA_OFF_NUM_HASH] = f->hashes_per_bis;
-	memcpy(&out[ABISA_OFF_HASHES], hashes, nh * ABISA_HASH_LEN);
-	memset(&out[ABISA_OFF_HASHES + nh * ABISA_HASH_LEN], 0, ABISA_SIG_LEN);
+	memcpy(&out[ABISA_OFF_HASHES], hashes, hash_octets);
+	memset(&out[ABISA_OFF_HASHES + hash_octets], 0, ABISA_SIG_LEN);
 	return size;
 }
 
 /* Build a zero-filled unsigned placeholder AD (Company ID 0xFFFF) matching B x N size. */
-size_t abisa_wire_placeholder(uint8_t num_bis, uint8_t hashes_per_bis, uint8_t *out,
-			     size_t out_size)
+size_t abisa_wire_placeholder(uint8_t version, uint8_t num_bis, uint8_t hashes_per_bis,
+			     uint8_t *out, size_t out_size)
 {
-	if (num_bis == 0 || hashes_per_bis == 0 ||
-	    (unsigned int)num_bis * hashes_per_bis > ABISA_MAX_HASHES) {
+	if (!abisa_version_supported(version) || num_bis == 0 || hashes_per_bis == 0 ||
+	    (unsigned int)num_bis * hashes_per_bis > abisa_max_hashes(version)) {
 		return 0;
 	}
-	size_t size = ABISA_AD_SIZE(num_bis, hashes_per_bis);
+	size_t size = abisa_ad_size(version, num_bis, hashes_per_bis);
 
 	if (out_size < size) {
 		return 0;
@@ -220,6 +237,8 @@ const char *abisa_wire_result_str(enum abisa_wire_result r)
 		return "malformed_counts";
 	case ABISA_WIRE_MALFORMED_DUPLICATE:
 		return "malformed_duplicate";
+	case ABISA_WIRE_MALFORMED_RESERVED:
+		return "malformed_reserved";
 	}
 	return "?";
 }

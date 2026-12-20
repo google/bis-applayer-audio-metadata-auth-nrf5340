@@ -83,6 +83,7 @@ struct ev {
 
 struct slot {
 	int64_t t_arrival;
+	uint32_t fid; /* the reference's id of the frame */
 	uint16_t len[ABISA_MAX_BIS];
 	uint8_t d[ABISA_MAX_BIS][ABISA_TX_MAX_SDU];
 };
@@ -90,6 +91,7 @@ struct slot {
 struct air {
 	int64_t k;
 	bool data;
+	uint32_t fid;
 	uint8_t st[ABISA_MAX_BIS];
 	uint16_t len[ABISA_MAX_BIS];
 	uint8_t d[ABISA_MAX_BIS][ABISA_TX_MAX_SDU];
@@ -172,12 +174,14 @@ struct sim {
 	/* channel */
 	bool ge_bad;
 	int64_t blackout_until;
+	int64_t pa_blackout_until;
 
 	/* receiver */
 	struct abisa_openssl rx_ossl;
 	struct abisa_crypto rx_crypto;
 	uint8_t pub[1][ABISA_KEY_LEN];
 	struct abisa_verifier *ver;
+	struct sim_oracle *oracle; /* the coverage credit's reference; NULL in version 1 */
 	bool joined;
 	bool running;
 	uint32_t epoch;
@@ -194,6 +198,7 @@ struct sim {
 	struct bass_act bass[BASS_RING];
 	uint32_t bass_n;
 	uint32_t seen_deauths, seen_reauths;
+	bool deauth_credit; /* the last deauthentication logged: the credit ran out */
 #endif
 };
 
@@ -375,13 +380,19 @@ static void rxlog(struct sim *s, const char *tag, const char *fmt, ...)
 	char line[200];
 	va_list ap;
 
-	if (s->rx_log == NULL) {
+	if (s->rx_log == NULL && s->cfg.verbose < 2) {
 		return;
 	}
 	va_start(ap, fmt);
 	vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
-	fprintf(s->rx_log, "%lld A %s %s\n", (long long)(rx_clock(s, s->now) / 1000), tag, line);
+	if (s->rx_log != NULL) {
+		fprintf(s->rx_log, "%lld A %s %s\n", (long long)(rx_clock(s, s->now) / 1000), tag,
+			line);
+	}
+	if (s->cfg.verbose > 1) {
+		printf("%9.3f A %s %s\n", (double)s->now / 1e6, tag, line);
+	}
 }
 
 /* ---- PA data ---- */
@@ -437,6 +448,10 @@ static int32_t pa_counter(const uint8_t *d, size_t len)
 		if (d[i + 1] == ABISA_AD_TYPE_MSD && len - i >= 14 && l >= 13 &&
 		    (uint16_t)(d[i + 2] | (d[i + 3] << 8)) == ABISA_COMPANY_ID &&
 		    d[i + ABISA_OFF_VERSION] != 0) {
+			/* 16 bits in version 1; version 2 has 8, then its reserved octet. */
+			if (d[i + ABISA_OFF_VERSION] == ABISA_VERSION_2) {
+				return (int32_t)d[i + 12];
+			}
 			return (int32_t)(d[i + 12] | (d[i + 13] << 8));
 		}
 		i += 1 + l;
@@ -471,6 +486,7 @@ static int port_send(void *user, const struct abisa_buf *sdus, uint8_t num_bis)
 		memcpy(q->d[b], sdus[b].p, n);
 		q->len[b] = (uint16_t)n;
 	}
+	q->fid = s->oracle != NULL ? oracle_tx_frame(s->oracle, sdus, num_bis) : 0;
 	s->ctl_n++;
 	return 0;
 }
@@ -483,6 +499,9 @@ static int port_write_pa(void *user, const uint8_t *ad, size_t len)
 	if (s->base_len + len > PA_MAX) {
 		s->st.pa_too_long++;
 		return -EMSGSIZE;
+	}
+	if (s->oracle != NULL) {
+		oracle_tx_pa(s->oracle, ad, len);
 	}
 	memcpy(d->d, s->base, s->base_len);
 	if (len > 0) {
@@ -557,12 +576,42 @@ static void schedule_tick(struct sim *s, int64_t t)
 	push(s, t, EV_TX_TICK, 0, s->tick_gen);
 }
 
+/* x to the n-th power (no libm). */
+static double pow_n(double x, unsigned int n)
+{
+	double r = 1;
+
+	for (; n != 0; n >>= 1) {
+		if (n & 1u) {
+			r *= x;
+		}
+		x *= x;
+	}
+	return r;
+}
+
+/* The chance that a PDU of `octets` (access address through CRC) takes a bit error. */
+static double pdu_loss(const struct sim *s, unsigned int octets)
+{
+	return s->cfg.ber > 0 ? 1 - pow_n(1 - s->cfg.ber, 8u * octets) : 0;
+}
+
 static bool sdu_lost(struct sim *s)
 {
 	if (s->now < s->blackout_until) {
 		return true;
 	}
 	if (s->ge_bad && rng_chance(&s->rng_ch, s->cfg.ge_loss)) {
+		return true;
+	}
+	/*
+	 * Bit errors: a BIS data PDU is 4 octets of access address, a 2-octet
+	 * header, the SDU and 3 octets of CRC; the SDU is lost if every
+	 * transmission of it takes an error.
+	 */
+	if (s->cfg.ber > 0 &&
+	    rng_chance(&s->rng_ch, pow_n(pdu_loss(s, 4u + 2u + SDU_LEN + 3u),
+					 s->cfg.bis_tx > 0 ? s->cfg.bis_tx : 1u))) {
 		return true;
 	}
 	return rng_chance(&s->rng_ch, s->cfg.sdu_loss);
@@ -604,11 +653,13 @@ static void on_iso(struct sim *s, int64_t k)
 				s->pipe_head = (s->pipe_head + 1) % 50u;
 				s->pipe_n--;
 				s->st.ctl_drops++;
+				score_ctl_drop(s->sc, s->now);
 			}
 		} else if (s->ctl_n >= 2 && s->ctl[s->ctl_head].t_arrival <= s->now - TOA_GUARD_US) {
 			s->ctl_head = (s->ctl_head + 1) % CTL_BUFS;
 			s->ctl_n--;
 			s->st.ctl_drops++;
+			score_ctl_drop(s->sc, s->now);
 			push(s, s->now + rng_range(&s->rng, 800, 2500), EV_TX_SENT, (uint32_t)k, 1);
 		}
 	}
@@ -617,6 +668,7 @@ static void on_iso(struct sim *s, int64_t k)
 			struct slot *q = &s->pipe[s->pipe_head];
 
 			a->data = true;
+			a->fid = q->fid;
 			for (unsigned int b = 0; b < s->cfg.num_bis; b++) {
 				a->len[b] = q->len[b];
 				memcpy(a->d[b], q->d[b], q->len[b]);
@@ -633,6 +685,7 @@ static void on_iso(struct sim *s, int64_t k)
 		struct slot *q = &s->ctl[s->ctl_head];
 
 		a->data = true;
+		a->fid = q->fid;
 		for (unsigned int b = 0; b < s->cfg.num_bis; b++) {
 			a->len[b] = q->len[b];
 			memcpy(a->d[b], q->d[b], q->len[b]);
@@ -646,7 +699,10 @@ static void on_iso(struct sim *s, int64_t k)
 	for (unsigned int b = 0; b < s->cfg.num_bis; b++) {
 		bool lost = sdu_lost(s);
 
-		a->st[b] = lost ? ABISA_SDU_LOST : (a->data ? ABISA_SDU_VALID : ABISA_SDU_EMPTY);
+		/* An event without data: an empty SDU, or (as the SDC reports it) a lost one. */
+		a->st[b] = lost || (!a->data && s->cfg.null_lost)
+				   ? ABISA_SDU_LOST
+				   : (a->data ? ABISA_SDU_VALID : ABISA_SDU_EMPTY);
 		if (lost) {
 			s->st.sdu_lost++;
 			any_lost = true;
@@ -660,10 +716,18 @@ static void on_iso(struct sim *s, int64_t k)
 
 static bool pa_lost(struct sim *s)
 {
-	if (s->now < s->blackout_until) {
+	if (s->now < s->blackout_until || s->now < s->pa_blackout_until) {
 		return true;
 	}
 	if (s->ge_bad && rng_chance(&s->rng_ch, s->cfg.ge_loss)) {
+		return true;
+	}
+	/*
+	 * Bit errors: an AUX_SYNC_IND PDU is 4 octets of access address, a
+	 * 2-octet header, 37 octets of extended header with the BIGInfo, the PA
+	 * data and 3 octets of CRC, sent once per PA event.
+	 */
+	if (rng_chance(&s->rng_ch, pdu_loss(s, 4u + 2u + 37u + s->pa_cur.len + 3u))) {
 		return true;
 	}
 	return rng_chance(&s->rng_ch, s->cfg.pa_loss);
@@ -704,12 +768,20 @@ static void gate_check(struct sim *s)
 	while (s->seen_deauths < s->gate.deauths) {
 		s->seen_deauths++;
 		s->st.gate_deauths++;
-		score_gate(s->sc, s->now, true);
+		s->st.credit_deauths += s->deauth_credit;
+		score_gate(s->sc, s->now, true, s->deauth_credit);
+		if (s->cfg.verbose > 0) {
+			printf("%9.3f A GATE deauth%s\n", (double)s->now / 1e6,
+			       s->deauth_credit ? " (credit)" : "");
+		}
 	}
 	while (s->seen_reauths < s->gate.reauths) {
 		s->seen_reauths++;
 		s->st.gate_reauths++;
-		score_gate(s->sc, s->now, false);
+		score_gate(s->sc, s->now, false, false);
+		if (s->cfg.verbose > 0) {
+			printf("%9.3f A GATE reauth\n", (double)s->now / 1e6);
+		}
 	}
 }
 
@@ -755,7 +827,13 @@ static int g_past(void *ctx, uint8_t bud, uint8_t src_id)
 
 static void g_log(void *ctx, const char *line)
 {
-	rxlog(ctx, "GATE", "%s", line);
+	struct sim *s = ctx;
+
+	/* The gate's decision ("bud=-"), not the operations on each bud that follow it. */
+	if (strncmp(line, "act=deauth bud=-", 16) == 0) {
+		s->deauth_credit = strstr(line, "why=credit") != NULL;
+	}
+	rxlog(s, "GATE", "%s", line);
 }
 
 static void bud_notify(struct sim *s, uint8_t i)
@@ -838,19 +916,37 @@ static void on_vevent(void *user, const struct abisa_event *ev)
 	const char *tag = abisa_rxlog_event(line, sizeof(line), ev, abisa_verifier_counts(s->ver));
 
 	rxlog(s, tag, "%s", line);
-	if (s->cfg.verbose > 0 && ev->type == ABISA_EV_ALERT) {
+	if (ev->type == ABISA_EV_PAYLOAD && (s->rx_log != NULL || s->cfg.verbose > 1)) {
+		/* The PA hashes against those of the received frames, as the firmware logs them. */
+		for (int i = 0, n; (n = abisa_rxlog_hashes(line, sizeof(line), s->ver, ev, i)) > 0;
+		     i += n) {
+			rxlog(s, "PAYH", "%s", line);
+		}
+	}
+	if (s->cfg.verbose == 1 && ev->type == ABISA_EV_ALERT) {
+		(void)abisa_rxlog_event(line, sizeof(line), ev, abisa_verifier_counts(s->ver));
 		printf("%9.3f A %s %s\n", (double)s->now / 1e6, tag, line);
 	}
 	score_rx_event(s->sc, s->now, ev);
 #if defined(SIM_HAVE_GATE)
 	if (s->cfg.gate) {
+		const int64_t rnow = rx_clock(s, s->now);
+
 		if (ev->type == ABISA_EV_PAYLOAD) {
 			bool all_ok, any_tamper, any_ok;
 
+			if (ev->version == ABISA_VERSION_2) {
+				abisa_gate_credit(&s->gate, ev->credit, rnow);
+			}
 			abisa_rxlog_payload_summary(ev, &all_ok, &any_tamper, &any_ok);
-			abisa_gate_payload(&s->gate, all_ok, any_tamper, rx_clock(s, s->now));
+			abisa_gate_payload(&s->gate, all_ok, any_tamper, rnow);
 		} else if (ev->type == ABISA_EV_ALERT) {
-			abisa_gate_alert(&s->gate, rx_clock(s, s->now));
+			abisa_gate_alert(&s->gate, rnow);
+		} else if (ev->info == ABISA_INFO_CREDIT) {
+			/* 1 s of audio without a verified hash: the gate mutes at 0. */
+			abisa_gate_credit(&s->gate, (uint8_t)ev->value, rnow);
+		} else if (ev->info == ABISA_INFO_VERSION) {
+			abisa_gate_credit(&s->gate, abisa_verifier_credit(s->ver), rnow);
 		}
 		gate_check(s);
 	}
@@ -872,6 +968,9 @@ static void on_rx_start(struct sim *s, uint32_t epoch)
 
 	abisa_verifier_start(s->ver, &st, rx_clock(s, s->now));
 	s->running = true;
+	if (s->oracle != NULL) {
+		oracle_rx_start(s->oracle, s->now);
+	}
 	rxlog(s, "SYNC", "big=synced bis=%u", (unsigned int)s->cfg.num_bis);
 #if defined(SIM_HAVE_GATE)
 	if (s->cfg.gate) {
@@ -895,6 +994,16 @@ static void on_rx_sdu(struct sim *s, uint32_t k, uint32_t epoch)
 	int64_t rnow = rx_clock(s, s->now);
 	uint32_t ts = (uint32_t)rx_clock(s, iso_time(k) + 3000);
 
+	if (s->oracle != NULL) {
+		oracle_rx_slot(s->oracle, s->now, k, a->data, a->fid, a->st);
+	}
+	for (unsigned int b = 0; b < s->cfg.num_bis; b++) {
+		if (a->st[b] == ABISA_SDU_LOST) {
+			score_rx_lost(s->sc, s->now);
+			break;
+		}
+	}
+
 	for (unsigned int b = 0; b < s->cfg.num_bis; b++) {
 		bool valid = a->st[b] == ABISA_SDU_VALID;
 
@@ -912,6 +1021,9 @@ static void on_rx_pa(struct sim *s, uint32_t j, uint32_t epoch)
 	struct pa_data *d = &s->pa_air[j % PA_RING];
 
 	score_rx_pa(s->sc, s->now, d->counter);
+	if (s->oracle != NULL) {
+		oracle_rx_pa(s->oracle, s->now, d->d, d->len);
+	}
 	abisa_rx_pa(s->ver, d->d, d->len, rx_clock(s, s->now));
 }
 
@@ -924,8 +1036,11 @@ void sim_cfg_defaults(struct sim_cfg *c, enum sim_profile profile)
 	c->signal = ABISA_SIGNAL_VARIED;
 	c->profile = profile;
 	c->duration_us = 60 * 1000000LL;
+	c->proto = ABISA_VERSION_2;
 	c->num_bis = 1;
 	c->hashes_per_bis = 4;
+	c->v2_windows = 2;
+	c->bis_tx = 3;
 	c->queue_depth = 2;
 	c->spacing_ms = 100;
 	if (profile == SIM_PROFILE_PA110) {
@@ -995,7 +1110,9 @@ struct sim *sim_new(const struct sim_cfg *cfg, struct sim_score *sc)
 		.crypto = &s->tx_crypto,
 		.broadcast_id = s->bid,
 		.num_bis = cfg->num_bis,
+		.proto = cfg->proto,
 		.hashes_per_bis = cfg->hashes_per_bis,
+		.v2_windows_per_bis = cfg->v2_windows,
 		.sdu_len = SDU_LEN,
 		.sdu_interval_us = SDU_INTERVAL_US,
 		.queue_depth = cfg->queue_depth,
@@ -1022,12 +1139,22 @@ struct sim *sim_new(const struct sim_cfg *cfg, struct sim_score *sc)
 		.num_keys = 1,
 		.on_event = on_vevent,
 		.user = s,
+		.versions = cfg->rx_versions,
 	};
 
 	if (abisa_verifier_init(s->ver, &vc) != 0) {
 		fprintf(stderr, "sim: abisa_verifier_init failed\n");
 		sim_free(s);
 		return NULL;
+	}
+	if (cfg->proto == ABISA_VERSION_2 &&
+	    (cfg->rx_versions == 0 || (cfg->rx_versions & ABISA_ACCEPT_V2) != 0)) {
+		s->oracle = oracle_new(cfg, s->bid, &s->rx_crypto, s->pub[0], sc);
+		if (s->oracle == NULL) {
+			fprintf(stderr, "sim: out of memory\n");
+			sim_free(s);
+			return NULL;
+		}
 	}
 	if (cfg->log_dir != NULL) {
 		char path[512];
@@ -1071,6 +1198,7 @@ void sim_free(struct sim *s)
 	abisa_openssl_deinit(&s->tx_ossl);
 	abisa_openssl_deinit(&s->rx_ossl);
 	sim_audio_free(s->audio);
+	oracle_free(s->oracle);
 	free(s->tx);
 	free(s->ver);
 	free(s->heap);
@@ -1182,6 +1310,11 @@ void sim_run(struct sim *s, sim_step_fn step, void *ctx)
 			break;
 		}
 	}
+	s->st.windows_ok = abisa_verifier_counts(s->ver)->windows_ok;
+	if (s->oracle != NULL) {
+		s->st.ref_windows = oracle_stats(s->oracle)->frames_verified /
+				    ABISA_V2_FRAMES_PER_WINDOW;
+	}
 }
 
 int64_t sim_now(const struct sim *s)
@@ -1250,6 +1383,9 @@ void sim_hash(struct sim *s, bool on)
 	} else {
 		score_disrupt(s->sc, s->now);
 	}
+	if (s->cfg.verbose > 0) {
+		printf("%9.3f S hash %s\n", (double)s->now / 1e6, on ? "on" : "off");
+	}
 }
 
 void sim_lag(struct sim *s, bool on)
@@ -1266,8 +1402,38 @@ void sim_blackout(struct sim *s, uint32_t ms)
 		s->blackout_until = until;
 	}
 	score_mark(s->sc, SIM_MARK_BURST_END, s->blackout_until);
+	score_blackout(s->sc, s->now, s->blackout_until);
 	if (s->cfg.verbose > 0) {
 		printf("%9.3f S blackout %ums\n", (double)s->now / 1e6, ms);
+	}
+}
+
+void sim_pa_blackout(struct sim *s, uint32_t ms)
+{
+	int64_t until = s->now + (int64_t)ms * 1000;
+
+	score_disrupt(s->sc, s->now);
+	if (until > s->pa_blackout_until) {
+		s->pa_blackout_until = until;
+	}
+	score_mark(s->sc, SIM_MARK_BURST_END, s->pa_blackout_until);
+	if (s->cfg.verbose > 0) {
+		printf("%9.3f S PA blackout %ums\n", (double)s->now / 1e6, ms);
+	}
+}
+
+void sim_null_lost(struct sim *s, bool on)
+{
+	s->cfg.null_lost = on;
+}
+
+void sim_channel(struct sim *s, double sdu_loss, double pa_loss)
+{
+	if (sdu_loss >= 0) {
+		s->cfg.sdu_loss = sdu_loss;
+	}
+	if (pa_loss >= 0) {
+		s->cfg.pa_loss = pa_loss;
 	}
 }
 
@@ -1294,6 +1460,9 @@ void sim_rx_leave(struct sim *s)
 	}
 	if (s->running) {
 		abisa_verifier_stop(s->ver, rx_clock(s, s->now));
+	}
+	if (s->oracle != NULL) {
+		oracle_rx_stop(s->oracle);
 	}
 	s->joined = false;
 	s->running = false;
@@ -1338,6 +1507,26 @@ void sim_tx_status(struct sim *s, struct abisa_tx_status *st)
 const struct abisa_counts *sim_rx_counts(const struct sim *s)
 {
 	return abisa_verifier_counts(s->ver);
+}
+
+uint8_t sim_rx_credit(const struct sim *s)
+{
+	return abisa_verifier_credit(s->ver);
+}
+
+bool sim_gate_authenticated(const struct sim *s)
+{
+#if defined(SIM_HAVE_GATE)
+	return s->gate.authenticated;
+#else
+	(void)s;
+	return true;
+#endif
+}
+
+const struct oracle_stats *sim_ref_stats(const struct sim *s)
+{
+	return s->oracle != NULL ? oracle_stats(s->oracle) : NULL;
 }
 
 const struct sim_stats *sim_stats(const struct sim *s)

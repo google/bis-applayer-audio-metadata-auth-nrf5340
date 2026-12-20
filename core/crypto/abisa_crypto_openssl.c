@@ -53,11 +53,11 @@ static int cmac_with_key(EVP_MAC_CTX *m, const uint8_t key[16], const struct abi
  * AES-128-CMAC. This is an intentional v1 choice (AES-128, the block cipher
  * under AES-CMAC, is widely available in Bluetooth Controllers), not an
  * implementation bug: see the cmac4 comment in abisa_crypto.h, and
- * SECURITY.md for the threat-model limit and the planned next-version salted
- * truncated SHA-256 upgrade.
+ * SECURITY.md for the threat-model limit that version 2's salted truncated
+ * SHA-256 removes.
  */
 static int os_cmac4(void *ctx, const struct abisa_buf *parts, size_t n_parts,
-		    uint8_t out[ABISA_HASH_LEN])
+		    uint8_t out[ABISA_V1_HASH_LEN])
 {
 	struct abisa_openssl *o = ctx;
 	uint8_t mac[16];
@@ -65,7 +65,45 @@ static int os_cmac4(void *ctx, const struct abisa_buf *parts, size_t n_parts,
 	if (cmac_with_key(o->mac_ctx, zero_key, parts, n_parts, mac) != 0) {
 		return -1;
 	}
-	memcpy(out, mac, ABISA_HASH_LEN);
+	memcpy(out, mac, ABISA_V1_HASH_LEN);
+	return 0;
+}
+
+/* Compute the full SHA-256 digest (FIPS 180-4) over scatter-gather buffer parts. */
+int abisa_openssl_sha256(struct abisa_openssl *o, const struct abisa_buf *parts, size_t n_parts,
+			uint8_t digest[32])
+{
+	unsigned int len = 0;
+
+	if (o->md == NULL || o->md_ctx == NULL ||
+	    EVP_DigestInit_ex2(o->md_ctx, o->md, NULL) != 1) {
+		return -1;
+	}
+	for (size_t i = 0; i < n_parts; i++) {
+		if (parts[i].len > 0 &&
+		    EVP_DigestUpdate(o->md_ctx, parts[i].p, parts[i].len) != 1) {
+			return -1;
+		}
+	}
+	if (EVP_DigestFinal_ex(o->md_ctx, digest, &len) != 1 || len != 32u) {
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * Compute the 8-octet ABISA v2 window hash primitive: the first 8 octets of
+ * SHA-256 over the parts (the salt, then the window's SDUs), in digest order.
+ */
+static int os_sha256_8(void *ctx, const struct abisa_buf *parts, size_t n_parts,
+		       uint8_t out[ABISA_V2_HASH_LEN])
+{
+	uint8_t digest[32];
+
+	if (abisa_openssl_sha256(ctx, parts, n_parts, digest) != 0) {
+		return -1;
+	}
+	memcpy(out, digest, ABISA_V2_HASH_LEN);
 	return 0;
 }
 
@@ -116,7 +154,7 @@ static int os_sign(void *ctx, const uint8_t *msg, size_t len, uint8_t sig[ABISA_
 	return ret;
 }
 
-/* Initialize OpenSSL CMAC context and optional Ed25519 signing key. */
+/* Initialize OpenSSL CMAC and SHA-256 contexts and the optional Ed25519 signing key. */
 int abisa_openssl_init(struct abisa_openssl *o, struct abisa_crypto *ops, const uint8_t *seed)
 {
 	memset(o, 0, sizeof(*o));
@@ -126,6 +164,12 @@ int abisa_openssl_init(struct abisa_openssl *o, struct abisa_crypto *ops, const 
 	}
 	o->mac_ctx = EVP_MAC_CTX_new(o->mac);
 	if (o->mac_ctx == NULL) {
+		abisa_openssl_deinit(o);
+		return -1;
+	}
+	o->md = EVP_MD_fetch(NULL, "SHA256", NULL);
+	o->md_ctx = EVP_MD_CTX_new();
+	if (o->md == NULL || o->md_ctx == NULL) {
 		abisa_openssl_deinit(o);
 		return -1;
 	}
@@ -139,15 +183,18 @@ int abisa_openssl_init(struct abisa_openssl *o, struct abisa_crypto *ops, const 
 	}
 	ops->ctx = o;
 	ops->cmac4 = os_cmac4;
+	ops->sha256_8 = os_sha256_8;
 	ops->ed25519_verify = os_verify;
 	ops->ed25519_sign = (seed != NULL) ? os_sign : NULL;
 	return 0;
 }
 
-/* Release OpenSSL key and MAC handles and zero the state struct. */
+/* Release OpenSSL key, MAC and digest handles and zero the state struct. */
 void abisa_openssl_deinit(struct abisa_openssl *o)
 {
 	EVP_PKEY_free(o->sign_key);
+	EVP_MD_CTX_free(o->md_ctx);
+	EVP_MD_free(o->md);
 	EVP_MAC_CTX_free(o->mac_ctx);
 	EVP_MAC_free(o->mac);
 	memset(o, 0, sizeof(*o));

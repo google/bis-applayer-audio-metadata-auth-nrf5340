@@ -20,13 +20,16 @@ from twister_harness import DeviceAdapter, Shell
 
 
 def test_assistant_boot_kats_and_status(dut: DeviceAdapter, shell: Shell) -> None:
-    lines = dut.readlines_until(regex=r"# KAT payload=", timeout=15.0)
+    lines = dut.readlines_until(regex=r"# KAT payload_v2=", timeout=15.0)
     joined = "\n".join(lines)
     assert re.search(r"# KAT cmac=ok\b", joined), joined
+    assert re.search(r"# KAT sha256=ok\b", joined), joined
     assert re.search(r"# KAT rfc8032=ok\b", joined), joined
     assert re.search(r"# KAT payload=ok\b", joined), joined
+    assert re.search(r"# KAT payload_v2=ok\b", joined), joined
 
     status_lines = shell.exec_command("abisa status")
     status = "\n".join(status_lines)
     assert "abisa assistant;" in status, status
     assert "crypto ok" in status, status
+    assert "coverage credit 10/10" in status, status

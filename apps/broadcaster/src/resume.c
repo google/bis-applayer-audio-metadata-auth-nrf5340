@@ -42,8 +42,19 @@
 #include "abisa_common.h"
 #include "tx.h"
 
-/* One payload covers N windows of 5 frames. */
-#define PERIOD_US ((uint32_t)CONFIG_ABISA_TX_HASHES_PER_BIS * 5u * TX_SDU_US)
+/*
+ * One payload covers N windows of 5 frames (payload version 1) or of 10
+ * (version 2): the counter allowance takes the shorter of the two periods,
+ * as "abisa proto" may switch the version at any time.
+ */
+#define PERIOD_US TX_PERIOD_MIN_US
+/*
+ * A version 2 timestamp may run 1 s ahead of the clock (it moves on when the
+ * 8-bit counter wraps within a second), so it may reach the saved limit
+ * itself. The next boot starts this far past the limit: every timestamp it
+ * sends is then newer than any sent before.
+ */
+#define TS_AHEAD_S 2u
 
 /*
  * The checks and saves run on their own preemptible queue below the PA
@@ -311,7 +322,7 @@ bool tx_resume_load(uint32_t *ts_base, uint16_t *first_counter)
 		rs.ctr_limit = 0u;
 		rs.version = 0u;
 	}
-	rs.ts_base = rs.ts_limit;
+	rs.ts_base = rs.ts_limit + TS_AHEAD_S;
 	rs.first_ctr = rs.ctr_limit;
 	*ts_base = rs.ts_base;
 	*first_counter = rs.first_ctr;

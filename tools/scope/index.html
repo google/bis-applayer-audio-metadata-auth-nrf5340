@@ -67,7 +67,7 @@
         <span class="divider" aria-hidden="true"></span>
 
         <button id="btnDemo" class="btn btn-demo" type="button" title="Run built-in real-time ABISA Demo Simulator (no hardware required)">Demo Sim</button>
-        <label id="wrapAutoShowcase" class="toggle-chip hidden" title="Automatically cycle Alter45, Replay, and Freeze faults in Demo mode">
+        <label id="wrapAutoShowcase" class="toggle-chip hidden" title="Automatically cycle Alter45, Replay, Freeze, and (in v2) signing outage / coverage credit in Demo mode">
           <input id="chkAutoShowcase" type="checkbox">
           <span>Auto-Cycle</span>
         </label>
@@ -117,17 +117,22 @@
 
         <span class="divider" aria-hidden="true"></span>
 
+        <select id="selProto" class="select-input compact-select" aria-label="TX payload version" title="TX payload version (abisa proto 1|2)">
+          <option value="2">v2 · SHA-256</option>
+          <option value="1">v1 · CMAC</option>
+        </select>
         <select id="selSignal" class="select-input compact-select" aria-label="TX test signal" title="TX LC3 audio test signal">
           <option value="varied">Signal: Varied</option>
           <option value="tone 440">Signal: Tone 440 Hz</option>
           <option value="silence">Signal: Silence</option>
         </select>
         <select id="selPaInterval" class="select-input compact-select" aria-label="TX PA interval" title="TX Periodic Advertising interval">
-          <option value="100">PA: 100ms</option>
+          <option value="50">PA: 50ms</option>
+          <option value="100" selected>PA: 100ms</option>
           <option value="110">PA: 110ms</option>
           <option value="200">PA: 200ms</option>
         </select>
-        <button id="btnTxHashToggle" class="btn btn-tx-subtle" type="button" title="Toggle ABISA signing (abisa hash on|off)">Hash: ON</button>
+        <button id="btnTxHashToggle" class="btn btn-tx-subtle" type="button" title="Toggle ABISA signing (abisa hash on|off); in v2 runs coverage credit out after ~1s">Hash: ON</button>
       </div>
 
       <div class="dock-section dock-rx">
@@ -175,7 +180,7 @@
           <div class="pane-head pane-head-tx">TX Broadcaster Console</div>
           <pre id="txLogView" class="log-view"></pre>
           <form id="formTxCmd" class="cmd-form">
-            <input id="inputTxCmd" class="text-input cmd-input" type="text" placeholder="TX shell command (e.g. abisa status, abisa fault alter 2)..." autocomplete="off">
+            <input id="inputTxCmd" class="text-input cmd-input" type="text" placeholder="TX shell command (e.g. abisa status, abisa proto 1|2, abisa fault alter 2)..." autocomplete="off">
             <button class="btn btn-tx" type="submit">Send</button>
           </form>
         </div>

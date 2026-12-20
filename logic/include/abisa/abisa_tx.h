@@ -30,9 +30,14 @@
  *   frame that is to be hashed in a ring. It never calls crypto.
  *
  * - The writer side, abisa_tx_process(), drains that ring into the payload
- *   builder (CMAC), keeps the newest completed payload, and when the write
- *   spacing allows, stamps the lag, signs (Ed25519) and writes the PA
- *   (port->write_pa). Every crypto call happens here, in one thread.
+ *   builder (AES-CMAC for version 1 payloads, SHA-256 for version 2), keeps
+ *   the newest completed payload, and when the write spacing allows, stamps
+ *   the lag, signs (Ed25519) and writes the PA (port->write_pa). Every crypto
+ *   call happens here, in one thread.
+ *
+ * The engine builds payload version 2 (10-frame windows, salted SHA-256) or
+ * version 1 (5-frame windows, AES-CMAC); abisa_tx_set_proto() switches
+ * between them while it streams (the broadcaster's "abisa proto").
  *
  * Shared state is guarded by port->lock/unlock (optional; NULL when one
  * thread drives everything, as in the simulator). The engine never holds the
@@ -109,10 +114,13 @@ struct abisa_tx_port {
 struct abisa_tx_cfg {
 	const struct abisa_tx_port *port;
 	void *user;                       /* passed to every port call */
-	const struct abisa_crypto *crypto; /* cmac4 and ed25519_sign, writer side only */
+	const struct abisa_crypto *crypto; /* cmac4, sha256_8 and ed25519_sign, writer side only */
 	uint32_t broadcast_id;            /* 24-bit BAP Broadcast_ID */
 	uint8_t num_bis;                  /* B, 1..ABISA_MAX_BIS */
-	uint8_t hashes_per_bis;           /* N, B x N <= ABISA_MAX_HASHES */
+	uint8_t proto;                    /* payload version to start with: ABISA_VERSION_1 or
+					   * ABISA_VERSION_2 (0 selects version 2) */
+	uint8_t hashes_per_bis;           /* N of version 1 payloads, B x N <= 43 (0 selects 4) */
+	uint8_t v2_windows_per_bis;       /* N of version 2 payloads, B x N <= 21 (0 selects 2) */
 	uint16_t sdu_len;                 /* octets per SDU, <= ABISA_TX_MAX_SDU */
 	uint32_t sdu_interval_us;         /* 10000 */
 	uint8_t queue_depth;              /* SDUs kept queued in the controller, 2..3 */
@@ -130,7 +138,8 @@ struct abisa_tx_cfg {
 					   * when completions come right after their event,
 					   * -interval/2 when they come right before one */
 	uint32_t spacing_ms;              /* minimum time between PA writes, e.g. 100 */
-	uint16_t first_counter;           /* counter of the first payload */
+	uint16_t first_counter;           /* counter of the first payload (version 2 sends its
+					   * low 8 bits) */
 	uint32_t ts_base;                 /* added to uptime seconds for the timestamp */
 	bool hash_on;                     /* start with hashing on */
 	bool lag_on;                      /* start with the lag-present bit set */
@@ -167,8 +176,9 @@ enum abisa_tx_malformed {
 	ABISA_TX_MAL_LEN_MINUS,    /* "len-1": last octet removed, length octet - 1 */
 	ABISA_TX_MAL_B0,           /* "b0": B = 0 (signed over it) */
 	ABISA_TX_MAL_N0,           /* "n0": N = 0 (signed over it) */
-	ABISA_TX_MAL_BN,           /* "bn": B x N = 44 > 43 (signed over it) */
+	ABISA_TX_MAL_BN,           /* "bn": B x N over its limit, 44 or 22 (signed over it) */
 	ABISA_TX_MAL_TRUNC,        /* "trunc": length octet intact, last 32 octets missing */
+	ABISA_TX_MAL_RSV,          /* "rsv": version 2, reserved octet = 0x01 (signed over it) */
 	ABISA_TX_MAL_COUNT
 };
 
@@ -179,7 +189,7 @@ struct abisa_tx_fault_req {
 	uint32_t ms;     /* alter45, freeze, suspend: duration; slip pair: spacing */
 	uint32_t age;    /* replay: written payloads back, default 10 */
 	uint32_t count;  /* replay: stored payloads written in a row, default 1 */
-	uint8_t version; /* version */
+	uint8_t version; /* version: the version octet to send, neither 1 nor 2 */
 	enum abisa_tx_malformed mal;
 	bool mid;        /* extra: in the middle of the payload instead of at its start */
 	bool early;      /* slip pair: early slips (else late) */
@@ -194,6 +204,7 @@ enum abisa_tx_frame_kind {
 	ABISA_TXR_GAP,       /* audio gap: drop the partial payload */
 	ABISA_TXR_HASH_OFF,  /* hashing turned off */
 	ABISA_TXR_HASH_ON,   /* hashing turned on */
+	ABISA_TXR_PROTO,     /* payload version changed: count = version, pos = N */
 };
 
 #define ABISA_TXR_F_NO_WRITE 0x01u /* payloads completed by these frames are never written */
@@ -206,7 +217,7 @@ struct abisa_tx_frame {
 	uint16_t ctr;       /* counter the TX side expects for its payload */
 	uint8_t kind;
 	uint8_t flags;
-	uint8_t pos;        /* position in its payload, 0..5N-1 */
+	uint8_t pos;        /* position in its payload, 0..frames per payload - 1 */
 	uint8_t sdu[ABISA_MAX_BIS][ABISA_TX_MAX_SDU];
 };
 
@@ -260,6 +271,9 @@ struct abisa_tx {
 	bool lag_on;
 	bool log_frames;
 	uint32_t spacing_us;
+	uint8_t proto;        /* payload version the TX side counts frames for */
+	uint8_t n;            /* its N */
+	uint16_t fpp;         /* frames per payload: 5N (version 1) or 10N (version 2) */
 
 	/* TX side */
 	bool started;
@@ -296,6 +310,8 @@ struct abisa_tx {
 
 	/* writer side */
 	struct abisa_builder builder;
+	uint8_t w_proto;      /* payload version the writer builds */
+	uint8_t w_n;
 	bool w_hash_on;
 	bool have_pend;
 	struct abisa_unsigned pend;
@@ -370,6 +386,14 @@ int64_t abisa_tx_process(struct abisa_tx *tx, int64_t now_us);
 /* ---- Control, from any thread ---- */
 
 void abisa_tx_set_hash(struct abisa_tx *tx, int64_t now_us, bool on);
+/*
+ * Switch the payload version (ABISA_VERSION_1 or ABISA_VERSION_2) while
+ * streaming: the payload being built is dropped and the next frame starts
+ * one of the new version; the counter carries on. Returns 0, -22 for another
+ * version or an N the builder can't take, or -16 (busy) while a fault is
+ * armed or active (their positions count frames of the old version).
+ */
+int abisa_tx_set_proto(struct abisa_tx *tx, int64_t now_us, uint8_t version);
 void abisa_tx_set_lag(struct abisa_tx *tx, int64_t now_us, bool on);
 int abisa_tx_set_spacing(struct abisa_tx *tx, int64_t now_us, uint32_t ms);
 void abisa_tx_set_log_frames(struct abisa_tx *tx, bool on);
@@ -402,15 +426,18 @@ struct abisa_tx_status {
 	uint32_t spacing_ms;
 	uint32_t broadcast_id;
 	uint8_t num_bis;
-	uint8_t hashes_per_bis;
+	uint8_t proto;             /* payload version being built: 1 or 2 */
+	uint8_t hashes_per_bis;    /* its N */
+	uint16_t frames_per_payload; /* 5N or 10N */
 	uint8_t depth;
 	uint8_t in_flight;
 	uint32_t next_ordinal;
 	uint32_t queued;
 	uint32_t completed;
-	uint16_t building_counter; /* counter of the payload being built */
+	uint16_t building_counter; /* counter of the payload being built (16 bits; version 2
+				    * sends the low 8) */
 	bool have_last;
-	uint16_t last_counter;     /* last payload written */
+	uint16_t last_counter;     /* last payload written, as sent */
 	uint16_t last_lag;         /* its raw lag field */
 	uint32_t writes;
 	uint32_t nowrites;

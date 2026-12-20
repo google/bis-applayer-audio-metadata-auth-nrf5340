@@ -371,6 +371,62 @@ static void test_payload_counter(void)
 	CHECK_EQ(abisa_paw_payload_counter(NULL, 0), -1);
 }
 
+/* Make the payload of make_pa() a version 2 one: 8-bit counter, reserved octet, B = 1, N = 2. */
+static void to_version2(uint8_t *pa, uint8_t counter)
+{
+	uint8_t *ad = &pa[BASE_LEN];
+
+	ad[ABISA_OFF_VERSION] = ABISA_VERSION_2;
+	ad[ABISA_OFF_COUNTER] = counter;
+	ad[ABISA_OFF_V2_RESERVED] = 0;
+	ad[ABISA_OFF_NUM_HASH] = 2; /* 2 hashes of 8 octets: the same 98-octet AD */
+}
+
+/* Version 2 payloads: the counter has 8 bits, and copies are compared like version 1's. */
+static void test_version2_payload(void)
+{
+	uint8_t pa[PA_LEN];
+
+	CHECK_EQ(ABISA_V2_AD_SIZE(1, 2), PAY_LEN);
+	make_pa(pa, 0x1234);
+	to_version2(pa, 0xfe);
+	CHECK_EQ(abisa_paw_payload_counter(pa, PA_LEN), 0xfe);
+
+	abisa_paw_init(&w);
+	CHECK_EQ(feed(pa, PA_LEN), 0);
+	CHECK_EQ(feed(pa, PA_LEN), 0);
+	CHECK(w.base_ref.valid);
+	CHECK_EQ(feed(pa, PA_LEN), 0); /* the first copy kept */
+	pa[OFF_HASH0 + 9] ^= 0x04;     /* a bit of the second 8-octet hash flips on air */
+	CHECK_EQ(feed(pa, PA_LEN), 1);
+	CHECK_EQ(f[0].kind, ABISA_PAW_MSD);
+	CHECK_EQ(f[0].n_diffs, 1);
+	CHECK_EQ(f[0].d[0].off, OFF_HASH0 + 9);
+	CHECK_EQ(f[0].counter, 0xfe);
+	pa[OFF_HASH0 + 9] ^= 0x04;
+	CHECK_EQ(feed(pa, PA_LEN), 0);
+
+	/* The next payloads, across the wrap of the 8-bit counter: new, not changes. */
+	make_pa(pa, 0);
+	to_version2(pa, 0xff);
+	CHECK_EQ(feed(pa, PA_LEN), 0);
+	make_pa(pa, 1);
+	to_version2(pa, 0x00);
+	CHECK_EQ(feed(pa, PA_LEN), 0);
+	CHECK_EQ(feed(pa, PA_LEN), 0);
+	CHECK_EQ(abisa_paw_payload_counter(pa, PA_LEN), 0);
+
+	/* The lag restamped in a copy is the payload's own doing, not a change on air. */
+	pa[BASE_LEN + ABISA_OFF_LAG] ^= 0x01;
+	(void)feed(pa, PA_LEN);
+	pa[BASE_LEN + ABISA_OFF_LAG] ^= 0x01;
+
+	/* A switch from version 2 to version 1 payloads is a new payload as well. */
+	make_pa(pa, 0x0102);
+	CHECK_EQ(feed(pa, PA_LEN), 0);
+	CHECK_EQ(abisa_paw_payload_counter(pa, PA_LEN), 0x0102);
+}
+
 int main(void)
 {
 	RUN(test_base_flip);
@@ -386,5 +442,6 @@ int main(void)
 	RUN(test_biginfo);
 	RUN(test_format);
 	RUN(test_payload_counter);
+	RUN(test_version2_payload);
 	return harness_done();
 }

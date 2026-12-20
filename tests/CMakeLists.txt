@@ -56,7 +56,7 @@ target_link_libraries(abisa_crypto_openssl PUBLIC abisa_core OpenSSL::Crypto)
 add_library(abisa_harness STATIC harness.c)
 
 enable_testing()
-foreach(t test_wire test_crypto test_builder test_verifier test_vectors)
+foreach(t test_wire test_crypto test_builder test_verifier test_verifier2 test_vectors)
   add_executable(${t} ${t}.c)
   target_link_libraries(${t} abisa_harness abisa_crypto_openssl abisa_core)
   add_test(NAME ${t} COMMAND ${t})

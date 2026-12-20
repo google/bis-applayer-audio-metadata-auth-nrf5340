@@ -26,13 +26,14 @@ Demo Sim mode).
 | **Dual-Scope Oscilloscope** | [tools/scope/README.md](tools/scope/README.md) | Browser Web Serial + Web Audio scope in Chrome/Edge, Demo Sim (no hardware), offline log replay, fault hotkeys, and WebM recording |
 | **Earbud Emulator** | [apps/earbud/README.md](apps/earbud/README.md) | 3rd-DK BASS Broadcast Sink emulator for testing the assistant's earbud gate, plus USB and RTT audio playback |
 | **Architecture Overview** | [docs/architecture.md](docs/architecture.md) | Before/after block diagrams of what ABISA adds to a Broadcast Source, Broadcast Assistant, and Broadcast Sink, and where the LC3 codec sits |
-| **Protocol Specification** | [docs/protocol.md](docs/protocol.md) | ABISA v1 over-the-air AD format, configurable Company ID (default `0xFFFF`), AES-128-CMAC audio hashing, Ed25519 signatures, and test key format |
+| **Protocol Specification** | [docs/protocol.md](docs/protocol.md) | ABISA v2 (salted truncated SHA-256, default) and v1 (AES-128-CMAC) over-the-air AD formats, configurable Company ID (default `0xFFFF`), Ed25519 signatures, coverage credit, and reference vectors |
 | **Broadcaster Reference** | [docs/broadcaster.md](docs/broadcaster.md) | Broadcaster CLI commands, test signals, fault injectors, PA intervals, and `-DFILE_SUFFIX=lab` persistence |
 | **Assistant Reference** | [docs/assistant.md](docs/assistant.md) | Assistant threads, scan watchdog, BASS earbud gate, CLI commands, and Kconfig options |
 | **Verifier Reference** | [docs/verifier.md](docs/verifier.md) | Assistant verifier design, lock/verdict state machine, tampering vs can't-verify separation, and known limits |
 | **Log Format Reference** | [docs/log_format.md](docs/log_format.md) | Structured Broadcaster (`T`), Assistant (`A`), and Earbud (`E`) log line grammar and field definitions |
 | **Hardware Bring-Up & OTA** | [docs/bringup.md](docs/bringup.md) | Multi-DK bring-up checks, RTT bridging, and automated over-the-air test suites |
 | **RTT Audio Streaming** | [docs/rtt_audio_stream.md](docs/rtt_audio_stream.md) | Binary framing and capture workflow for `abisa audio grab` and `abisa stream` on RTT channel 1 |
+| **State-Transition & BIG Resume Timing** | [docs/state_transition_timing.md](docs/state_transition_timing.md) | Measured nRF5340 TX `Configured ↔ Streaming`, PA-synced RX BIG resume (`40–1,000ms` PA), delegated BASS `Modify Source` (`51.25ms` ACL), and cold acquisition latencies |
 | **BIS Pause Behavior Notes** | [docs/nRF_Zephyr_BIS_pause_behavior.md](docs/nRF_Zephyr_BIS_pause_behavior.md) | SoftDevice Controller vs Zephyr LL BIS PDU and host status behavior during audio pauses |
 
 ## Demo videos
@@ -63,9 +64,9 @@ https://github.com/user-attachments/assets/67294558-fda3-4324-8505-35e2726e0b34
 ## Repository layout
 
 - `core/`: standalone C99 library (no RTOS, no dynamic allocation) for the
-  [over-the-air AD format](docs/protocol.md), AES-128-CMAC + Ed25519 crypto (OpenSSL 3.x on host,
-  PSA Crypto on nRF5340 CC312), payload builder (`abisa_builder`), and stream verifier
-  (`abisa_verifier`).
+  [over-the-air AD format](docs/protocol.md), salted SHA-256 (v2) + AES-128-CMAC (v1) + Ed25519
+  crypto (OpenSSL 3.x on host, PSA Crypto on nRF5340 CC312), payload builder (`abisa_builder`), and
+  stream verifier (`abisa_verifier`, v1 + v2 with coverage credit).
 
 - `logic/`: portable C99 app logic — broadcaster engine + test signals (`abisa_tx`, `abisa_signal`),
   BASS earbud gate (`abisa_gate`), earbud emulator controller (`abisa_bud`), structured log
@@ -77,8 +78,10 @@ https://github.com/user-attachments/assets/67294558-fda3-4324-8505-35e2726e0b34
   Nordic's SoftDevice Controller on the network core via sysbuild.
 
 - `sim/`: `abisa_sim`, a deterministic end-to-end host simulator scoring broadcaster, channel,
-  verifier, and gate behavior against acceptance targets `A1`–`A6` and `A9` (`A7` and `A8` are
-  hardware checks in [docs/bringup.md](docs/bringup.md)).
+  verifier, and gate behavior against acceptance targets `A1`–`A6`, `A9`, and `A10` (v2 coverage
+  credit against a ground-truth reference oracle; `A7` and `A8` are hardware checks in
+  [docs/bringup.md](docs/bringup.md)), including `--proto 1|2`, `--accept`, `--pa-ms`, `--ber`,
+  `--null-lost`, and `credit`/`ber` scenarios.
 
 - `tests/`: host CTest suites (`-Werror`, ASan, UBSan) and `tests/zephyr/` Zephyr `native_sim`
   Ztest integration suites (`crypto_psa`, `pa_writer`, `asst_gate`, `asst_pipe`, `asst_sync`).
@@ -89,9 +92,9 @@ https://github.com/user-attachments/assets/67294558-fda3-4324-8505-35e2726e0b34
 
 - `docs/`: user guides, protocol spec, and technical references (linked in the table above).
 
-Implements the ABISA v1 over-the-air payload format ([docs/protocol.md](docs/protocol.md)) on top of
-standard Bluetooth Core, BAP, BASS, LC3, AES-CMAC (RFC 4493), and Ed25519 (RFC 8032) specs and the
-nRF Connect SDK.
+Implements the ABISA v2 (default) and v1 over-the-air payload formats
+([docs/protocol.md](docs/protocol.md)) on top of standard Bluetooth Core, BAP, BASS, LC3, SHA-256
+(FIPS 180-4), AES-CMAC (RFC 4493), and Ed25519 (RFC 8032) specs and the nRF Connect SDK.
 
 ## Prerequisites
 
@@ -159,8 +162,8 @@ nrfutil sdk-manager toolchain launch --ncs-version v2.9.0 --install-dir "${NCS_D
 The Manufacturer Specific Data Company ID defaults to `0xFFFF` (Bluetooth SIG's reserved internal
 and interoperability test ID). To use your assigned Company ID, pass
 `-- -DCONFIG_ABISA_COMPANY_ID=0x....` to both firmware builds and `-DABISA_COMPANY_ID=0x....` to
-host CMake builds. With a custom Company ID, `test_vectors` runs its CMAC and Ed25519 checks and
-skips the static `0xFFFF` AD/PA reference vectors.
+host CMake builds. With a custom Company ID, `test_vectors` runs its CMAC, SHA-256, and Ed25519
+checks and skips the static `0xFFFF` AD/PA reference vectors.
 
 Add `-DFILE_SUFFIX=usb` on the assistant to stream stereo USB audio over the DK's **nRF USB** port
 (`J3`, long edge: right = raw received audio, left = gated earbud audio). This build also enables
@@ -199,26 +202,31 @@ nrfutil sdk-manager toolchain launch --ncs-version v2.9.0 --install-dir "${NCS_D
 
 These follow from the protocol itself; the assistant reports them as "can't verify":
 
-- **Hash off looks like the placeholder attack.** Swapping in the placeholder, stripping the ABISA
-  AD, or rewriting the version looks the same as a broadcaster with hashing off. The assistant
-  reports the stream as unprotected or unsupported, and the reactive gate stays authenticated.
+- **Hash off looks like the placeholder attack (v1 only).** Swapping in the placeholder, stripping
+  the ABISA AD, or rewriting the version looks the same as a broadcaster with hashing off. On a v1
+  stream the assistant reports the stream as unprotected or unsupported and keeps the gate open; on
+  a v2 stream the 1 s coverage credit drains and mutes the gate (`why=credit`).
 
-- **Overshadowing the PA.** Placeholders and PA reports without ABISA aren't authenticated, so
-  overshadowing the PA with them makes everything "can't verify".
+- **Overshadowing the PA.** Placeholders and PA reports without ABISA aren't authenticated. On a v1
+  stream overshadowing makes everything "can't verify"; on a v2 stream it drains coverage credit and
+  mutes within about 1 s.
 
-- **Audio gaps.** Uncovered frames right before a gap look like a dropped partial payload (< 5N
-  frames); extra frames at a payload boundary next to an empty or lost slot look the same.
+- **Audio gaps.** Uncovered frames right before a gap look like a dropped partial payload (< `5N`
+  frames in v1; < `10N` in v2, costing coverage credit); extra frames at a payload boundary next to
+  an empty or lost slot look the same.
 
 - **NULL events.** Replacing frames with NULL events while withholding their payloads looks like a
-  suspend.
+  suspend (and drains coverage credit on SoftDevice Controller hardware where NULL events arrive as
+  lost).
 
 - **Periodic audio.** Content hashes can't detect whole periods of perfectly periodic audio inserted
   or removed. In steady tones or silence, altered/inserted/removed frames often can't be placed
   until varied audio returns.
 
-- **Slips.** Drops or insertions of 1–2 frames leaving empty events look like controller slips (high
-  rates raise `slip_anomaly`). 2 early slips with no complete window between them look like 3–4
-  missing frames and trigger a tamper alert.
+- **Slips (v1).** In v1, drops or insertions of 1–2 frames leaving empty events look like controller
+  slips (high rates raise `slip_anomaly`), and 2 early slips with no complete window between them
+  look like 3–4 missing frames and trigger a tamper alert. In v2, late slips verify normally while
+  early slips / removed frames alert immediately as `missing_frames`.
 
 - **Replay memory is bounded.** Timestamps act as nonces, so replays after an assistant reset or of a
   broadcast not seen for 12 h can't be caught.

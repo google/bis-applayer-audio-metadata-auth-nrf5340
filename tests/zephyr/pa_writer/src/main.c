@@ -19,6 +19,7 @@
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/ztest.h>
 
+#include "abisa/abisa_wire.h"
 #include "stubs.h"
 #include "tx.h"
 
@@ -44,25 +45,66 @@ ZTEST(pa_writer_tests, test_crypto_init_and_fallback_ops)
 {
 	const struct abisa_crypto *ops = pa_writer_crypto();
 	uint8_t msg[4] = {1, 2, 3, 4};
-	uint8_t out[ABISA_HASH_LEN];
+	uint8_t out[ABISA_V1_HASH_LEN], out2[ABISA_V2_HASH_LEN];
 	uint8_t sig[ABISA_SIG_LEN];
 	struct abisa_buf part = {.p = msg, .len = sizeof(msg)};
 
+	/* Both hashes are always there: "abisa proto" may switch the payload version. */
 	zassert_not_null(ops);
 	zassert_not_null(ops->cmac4);
+	zassert_not_null(ops->sha256_8);
 	zassert_not_null(ops->ed25519_sign);
 
-	if (IS_ENABLED(CONFIG_TEST_PA_WRITER_CRYPTO_FAIL)) {
-		zassert_equal(start_status, -10);
+	if (IS_ENABLED(CONFIG_TEST_PA_WRITER_CRYPTO_FAIL) ||
+	    IS_ENABLED(CONFIG_TEST_PA_WRITER_NO_SHA)) {
+		/* A failed self-test, or a backend without one of the 2 hashes: no signing. */
+		zassert_equal(start_status,
+			      IS_ENABLED(CONFIG_TEST_PA_WRITER_CRYPTO_FAIL) ? -10 : 0);
 		zassert_false(pa_writer_can_sign());
 		/* Fallback ops must refuse without crashing or signing. */
 		zassert_equal(ops->cmac4(ops->ctx, &part, 1, out), -1);
+		zassert_equal(ops->sha256_8(ops->ctx, &part, 1, out2), -1);
 		zassert_equal(ops->ed25519_sign(ops->ctx, msg, sizeof(msg), sig), -1);
 	} else {
 		zassert_equal(start_status, 0);
 		zassert_true(pa_writer_can_sign());
 		zassert_equal(ops->cmac4(ops->ctx, &part, 1, out), 0);
+		zassert_equal(ops->sha256_8(ops->ctx, &part, 1, out2), 0);
 		zassert_equal(ops->ed25519_sign(ops->ctx, msg, sizeof(msg), sig), 0);
+	}
+}
+
+/*
+ * Both payload versions give a 98-octet AD at their default N (4 hashes of 4
+ * octets in version 1, 2 of 8 in version 2): each is written whole behind
+ * the BASE, and the larger of the 2 fits the unchained budget with it.
+ */
+ZTEST(pa_writer_tests, test_both_payload_versions_fit)
+{
+	uint8_t base_svc[36]; /* the BASE service data of 1 BIS: a 38-octet AD */
+	uint8_t ad[ABISA_MAX_AD_SIZE];
+
+	BUILD_ASSERT(ABISA_V1_AD_SIZE(1, 4) == 98u && ABISA_V2_AD_SIZE(1, 2) == 98u);
+	BUILD_ASSERT(ABISA_V2_AD_SIZE(2, 2) == 114u && ABISA_V2_AD_SIZE(4, 2) == 146u);
+	BUILD_ASSERT(TX_AD_MAX == 98u);
+	BUILD_ASSERT(TX_V1_PERIOD_US == 200000u && TX_V2_PERIOD_US == 200000u &&
+		     TX_PERIOD_MIN_US == 200000u);
+	BUILD_ASSERT(sizeof(base_svc) + 2u + TX_AD_MAX + 1u <= 218u);
+
+	memset(base_svc, 0x42, sizeof(base_svc));
+	zassert_equal(pa_writer_set_base(dummy_adv, base_svc, sizeof(base_svc)), 0);
+	for (uint8_t version = ABISA_VERSION_1; version <= ABISA_VERSION_2; version++) {
+		const uint8_t n = version == ABISA_VERSION_2 ? TX_V2_N : TX_V1_N;
+		const size_t len = abisa_wire_placeholder(version, TX_NUM_BIS, n, ad, sizeof(ad));
+
+		zassert_equal(len, 98u);
+		ad[ABISA_OFF_VERSION] = version;
+		zassert_equal(pa_writer_write(NULL, ad, len), 0);
+		zassert_equal(g_pw_stubs.last_ad_count, 2u);
+		zassert_equal(g_pw_stubs.last_ad_types[1], 0xff);
+		zassert_equal(g_pw_stubs.last_ad_lens[1], len - 2u);
+		zassert_mem_equal(g_pw_stubs.last_ad_bytes[1], &ad[2], len - 2u);
+		zassert_equal(pa_writer_pa_len(), (uint32_t)(sizeof(base_svc) + 2u + len));
 	}
 }
 

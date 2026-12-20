@@ -49,6 +49,7 @@ static const char *const mal_names[ABISA_TX_MAL_COUNT] = {
 	[ABISA_TX_MAL_N0] = "n0",
 	[ABISA_TX_MAL_BN] = "bn",
 	[ABISA_TX_MAL_TRUNC] = "trunc",
+	[ABISA_TX_MAL_RSV] = "rsv",
 };
 
 const char *abisa_tx_fault_name(enum abisa_tx_fault_kind kind)
@@ -65,7 +66,7 @@ const char *abisa_tx_fault_usage(void)
 {
 	return "alter [n] [win] | alter45 <sec> | extra <k> [mid] | skip <k=3..20> | "
 	       "skippay <n> | freeze [sec] | replay [age] [count] | badsig [n] | bcid [n] | "
-	       "malformed <len+1|len-1|b0|n0|bn|trunc> [n] | version <v> [n] | "
+	       "malformed <len+1|len-1|b0|n0|bn|trunc|rsv> [n] | version <v> [n] | "
 	       "suspend <sec> [pos] | slip late|early <1|2> [pos] | "
 	       "slip pair <late|early> <ms> [1|2] | clear";
 }
@@ -251,8 +252,8 @@ int abisa_tx_fault_parse(int argc, char **argv, struct abisa_tx_fault_req *req, 
 	if (strcmp(k, "malformed") == 0) {
 		req->kind = ABISA_TXF_MALFORMED;
 		if (argc < 2) {
-			return fail(err, err_size, "usage: malformed <len+1|len-1|b0|n0|bn|trunc> [n]",
-				    NULL);
+			return fail(err, err_size,
+				    "usage: malformed <len+1|len-1|b0|n0|bn|trunc|rsv> [n]", NULL);
 		}
 		req->mal = ABISA_TX_MAL_COUNT;
 		for (unsigned int i = 0; i < ABISA_TX_MAL_COUNT; i++) {
@@ -338,9 +339,10 @@ static uint32_t def(uint32_t v, uint32_t d)
 	return v != 0u ? v : d;
 }
 
-int abisa_tx_fault_check(struct abisa_tx_fault_req *r, uint8_t num_bis, uint8_t hashes_per_bis)
+int abisa_tx_fault_check(struct abisa_tx_fault_req *r, uint8_t version, uint8_t num_bis,
+			 uint8_t hashes_per_bis)
 {
-	uint32_t fpp = ABISA_FRAMES_PER_WINDOW * (uint32_t)hashes_per_bis;
+	uint32_t fpp = abisa_frames_per_window(version) * (uint32_t)hashes_per_bis;
 	bool pos_ok = r->pos < 0 || (uint32_t)r->pos < fpp;
 
 	(void)num_bis;
@@ -390,10 +392,15 @@ int abisa_tx_fault_check(struct abisa_tx_fault_req *r, uint8_t num_bis, uint8_t 
 		return r->n <= 10000u ? 0 : -EINVAL;
 	case ABISA_TXF_MALFORMED:
 		r->n = def(r->n, 1);
-		return r->n <= 10000u && (unsigned int)r->mal < ABISA_TX_MAL_COUNT ? 0 : -EINVAL;
+		/* The reserved octet exists in version 2 only. */
+		return r->n <= 10000u && (unsigned int)r->mal < ABISA_TX_MAL_COUNT &&
+				       (r->mal != ABISA_TX_MAL_RSV || version == ABISA_VERSION_2)
+			       ? 0
+			       : -EINVAL;
 	case ABISA_TXF_VERSION:
 		r->n = def(r->n, 1);
-		return r->n <= 10000u && r->version != ABISA_VERSION ? 0 : -EINVAL;
+		/* A version no parser accepts: neither 1 nor 2. */
+		return r->n <= 10000u && !abisa_version_supported(r->version) ? 0 : -EINVAL;
 	case ABISA_TXF_CLEAR:
 		return 0;
 	default:

@@ -45,6 +45,8 @@ typedef uint8_t psa_ecc_family_t;
 #define PSA_KEY_USAGE_VERIFY_MESSAGE    ((psa_key_usage_t)0x00000800u)
 
 #define PSA_ALG_CMAC                    ((psa_algorithm_t)0x03c00200u)
+#define PSA_ALG_SHA_256                 ((psa_algorithm_t)0x02000009u)
+#define PSA_HASH_LENGTH(alg)            ((alg) == PSA_ALG_SHA_256 ? 32u : 0u)
 #define PSA_ALG_PURE_EDDSA              ((psa_algorithm_t)0x06000800u)
 
 #define PSA_ECC_FAMILY_TWISTED_EDWARDS  ((psa_ecc_family_t)0x42u)
@@ -67,6 +69,12 @@ typedef struct {
 } psa_mac_operation_t;
 
 #define PSA_MAC_OPERATION_INIT {0}
+
+typedef struct {
+	uint32_t handle;
+} psa_hash_operation_t;
+
+#define PSA_HASH_OPERATION_INIT {0}
 
 static inline void psa_reset_key_attributes(psa_key_attributes_t *a)
 {
@@ -116,6 +124,15 @@ psa_status_t psa_mac_update(psa_mac_operation_t *operation, const uint8_t *input
 psa_status_t psa_mac_sign_finish(psa_mac_operation_t *operation, uint8_t *mac, size_t mac_size,
 				 size_t *mac_length);
 psa_status_t psa_mac_abort(psa_mac_operation_t *operation);
+
+psa_status_t psa_hash_setup(psa_hash_operation_t *operation, psa_algorithm_t alg);
+psa_status_t psa_hash_update(psa_hash_operation_t *operation, const uint8_t *input,
+			     size_t input_length);
+psa_status_t psa_hash_finish(psa_hash_operation_t *operation, uint8_t *hash, size_t hash_size,
+			     size_t *hash_length);
+psa_status_t psa_hash_abort(psa_hash_operation_t *operation);
+psa_status_t psa_hash_compute(psa_algorithm_t alg, const uint8_t *input, size_t input_length,
+			      uint8_t *hash, size_t hash_size, size_t *hash_length);
 
 psa_status_t psa_verify_message(psa_key_id_t key, psa_algorithm_t alg, const uint8_t *input,
 				size_t input_length, const uint8_t *signature,

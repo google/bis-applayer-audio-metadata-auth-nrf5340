@@ -62,6 +62,34 @@ config ABISA_ASST_SCAN_STALL_REBOOT
 	  traffic); pa=create_stuck still reboots after 3 consecutive failed
 	  cycles when a target is in view.
 
+choice ABISA_ASST_ACCEPT
+	prompt "Payload versions to verify"
+	default ABISA_ASST_ACCEPT_BOTH
+	help
+	  Version 2 payloads (salted truncated SHA-256 over 100ms windows) come
+	  with the coverage credit: 1 s of audio played without a verified hash
+	  deauthenticates the earbuds until verification resumes. Version 1
+	  payloads (AES-128-CMAC over 50ms windows) have no credit. A payload of
+	  a version that isn't accepted counts as an unsupported version: it
+	  can't be verified, and raises no alert.
+
+config ABISA_ASST_ACCEPT_BOTH
+	bool "Versions 1 and 2"
+	help
+	  Follows whichever version the broadcaster sends, also when it
+	  switches. The credit runs while the stream carries version 2.
+
+config ABISA_ASST_ACCEPT_V2
+	bool "Version 2 only"
+	help
+	  The credit runs from the moment the stream is joined, so a broadcast
+	  without version 2 payloads is muted after 1 s.
+
+config ABISA_ASST_ACCEPT_V1
+	bool "Version 1 only"
+
+endchoice
+
 config ABISA_ASST_TEST_LOSS
 	bool "Assistant-side loss injection (abisa rxdrop), for channel-stress tests"
 	default y
@@ -113,7 +141,7 @@ config ABISA_ASST_AUDIO_JOIN_MS
 config ABISA_ASST_AUDIO_GRAB_KB
 	int "RAM for RTT channel 1 captures/streaming (abisa audio grab / abisa stream), in KB"
 	range 32 256
-	default 160
+	default 64
 	help
 	  Captures of the stereo output as sent: 16-bit for up to KB/64 s at
 	  16 kHz, mu-law for twice as long. Also reused as a ping-pong ring for

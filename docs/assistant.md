@@ -10,7 +10,7 @@ portable verifier rules, see [verifier.md](verifier.md).
 | :--- | :--- | :--- |
 | **BT RX callbacks** (coop prio 8) | `apps/assistant/src/sync.c`, `gate.c` | Scan reports, PA reports, BIG/ISO SDU receive callbacks, BASS GATT callbacks (`K_NO_WAIT` copy, never runs crypto) |
 | **System workqueue** | `apps/assistant/src/sync.c`, `gate.c` | Scan start/restart, BIG sync/terminate, scan watchdog, BASS `add_src`/`mod_src`/`PAST` GATT calls |
-| **Verifier thread** (`asst_thread`, prio 5) | `apps/assistant/src/asst_pipe.c` | Boot crypto KATs, `abisa_verifier`, `abisa_gate`, SDU (`32`) and PA (`4`) queue drain, 10 s `A STAT` |
+| **Verifier thread** (`asst_thread`, prio 5, 12 KB stack) | `apps/assistant/src/asst_pipe.c` | Boot crypto KATs, `abisa_verifier`, `abisa_gate`, SDU (`32`) and PA (`4`) queue drain, 10 s `A STAT` |
 | **Audio threads** (`-DFILE_SUFFIX=usb`, `dec_thread` prio 3) | `apps/assistant/src/audio_out.c` | `liblc3` decode (preempts verifier), `abisa_earbud` gated left-channel model, USB audio out, RTT ch1 capture/stream |
 | **Shell** (`uart:~$` / `rtt:~$`) | `apps/assistant/src/shell_asst.c` | `abisa ...` control commands and status queries |
 
@@ -55,15 +55,21 @@ events), sends PAST, and runs `logic/src/abisa_gate.c`:
 - Any tamper alert (`A ALR`) modifies the earbud's BASS receive state to `BIS_Sync = 0` while
   keeping PA sync up.
 
-- 3 consecutive fully verified payloads (all windows `O`, e.g., `res=OOOO` at `N = 4`) restore
-  `BIS_Sync`. `"Can't verify"` states (`hash_off`, `no_abisa`, `unsupported`) don't deauthenticate
-  the gate — see [SECURITY.md](../SECURITY.md#threat-model-and-limits).
+- On a version 2 stream, the coverage credit (`0..10`) also deauthenticates the gate
+  (`A GATE act=deauth bud=- why=credit`) when 1 s of played audio goes unverified (missing PA,
+  lost BIS frames, placeholder, or pauses reported as lost by SDC), and holds the gate muted while
+  credit stays at 0 ([verifier.md](verifier.md#coverage-credit)).
+
+- 3 consecutive fully verified payloads (all windows `O`, e.g., `res=OO` in version 2 or `res=OOOO`
+  in version 1) — with coverage credit > 0 in version 2 — restore `BIS_Sync`. On a version 1 stream,
+  `"Can't verify"` states (`hash_off`, `no_abisa`, `unsupported`) don't deauthenticate the gate —
+  see [SECURITY.md](../SECURITY.md#threat-model-and-limits).
 
 ## Shell (`abisa`, on UART and RTT)
 
 | Command | What it does |
 | :--- | :--- |
-| `abisa status` | Sync state, scan health, PA watch counters, verifier stats, and bonded earbud gate status |
+| `abisa status` | Sync state, scan health, PA watch counters, payload version and coverage credit, verifier stats, and bonded earbud gate status |
 | `abisa target [name <sub> \| id <hex> \| any \| default]` | Show or update persistent broadcast scan filter and rescan |
 | `abisa reset` | Clear verifier counts, replay memory, and PA watch stats/miss counts (keeps PA watch baselines) |
 | `abisa scanstall` | Test hook: stop the scan behind the assistant's back so the watchdog restarts it |
@@ -85,6 +91,7 @@ See the Broadcaster/Assistant `LED1`–`LED5` table in [quickstart.md](quickstar
 | Option | Default | Meaning |
 | :--- | :--- | :--- |
 | `CONFIG_ABISA_COMPANY_ID` | `0xFFFF` | Manufacturer Specific Data Company ID matched in PA reports |
+| `CONFIG_ABISA_ASST_ACCEPT_BOTH` / `_V2` / `_V1` | `ACCEPT_BOTH` | Payload versions accepted by the verifier (`1` and `2`, `2` only, or `1` only); excluded versions classify as `unsupported` |
 | `CONFIG_ABISA_TEST_KEY` | `y` | Trust the public interoperability Ed25519 test key ([SECURITY.md](../SECURITY.md)) |
 | `CONFIG_ABISA_EXTRA_TRUSTED_KEY` | `""` | Extra trusted Ed25519 public key (64 hex chars) |
 | `CONFIG_ABISA_ASST_TARGET_NAME` | `"abisa TX"` | Default Broadcast Name substring filter (empty: any ABISA broadcast) |
@@ -100,7 +107,7 @@ See the Broadcaster/Assistant `LED1`–`LED5` table in [quickstart.md](quickstar
 | `CONFIG_ABISA_ASST_AUDIO_TARGET_MS` | `40` | USB audio buffer target (`20`–`100ms`, USB build) |
 | `CONFIG_ABISA_ASST_AUDIO_LINK_MS` | `50` | Simulated BASS gate write latency (`0`–`2000ms`, USB build) |
 | `CONFIG_ABISA_ASST_AUDIO_JOIN_MS` | `20` | Simulated earbud BIG sync join delay (`0`–`2000ms`, USB build) |
-| `CONFIG_ABISA_ASST_AUDIO_GRAB_KB` | `160` | RAM ring for RTT ch1 `grab` / `stream` (`32`–`256` KB, USB build) |
+| `CONFIG_ABISA_ASST_AUDIO_GRAB_KB` | `64` | RAM ring for RTT ch1 `grab` / `stream` (`32`–`256` KB, USB build) |
 
 ## Log lines
 

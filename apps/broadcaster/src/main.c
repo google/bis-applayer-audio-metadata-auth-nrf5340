@@ -269,14 +269,14 @@ static int setup_advertising(void)
 		goto err_unwind;
 	}
 	/* base.len + 2 is the full BASE AD (length + Service Data - 16-bit UUID (0x16) + data).
-	 * ABISA_AD_SIZE() already includes the ABISA AD length octet (98 octets for default B=1,
-	 * N=4; 136 octets total in normal operation). The trailing + 1 accounts for the
-	 * "abisa fault malformed len+1" (ABISA_TX_MAL_LEN_PLUS) fault injector in abisa_tx.c,
-	 * which appends 1 extra 0x00 octet to trip the assistant's AD-length check (137 octets max).
-	 * Fail fast if the combined AdvData exceeds the 218-octet unchained AUX_SYNC_IND budget.
+	 * TX_AD_MAX is the larger ABISA AD of the 2 payload versions, its length octet included
+	 * (98 octets for the default B=1 with N=2 in version 2 or N=4 in version 1; 136 octets
+	 * total in normal operation). The trailing + 1 accounts for the "abisa fault malformed
+	 * len+1" (ABISA_TX_MAL_LEN_PLUS) fault injector in abisa_tx.c, which appends 1 extra 0x00
+	 * octet to trip the assistant's AD-length check (137 octets max). Fail fast if the
+	 * combined AdvData exceeds the 218-octet unchained AUX_SYNC_IND budget.
 	 */
-	size_t pa_max = base.len + 2u +
-			ABISA_AD_SIZE(TX_NUM_BIS, CONFIG_ABISA_TX_HASHES_PER_BIS) + 1u;
+	size_t pa_max = base.len + 2u + TX_AD_MAX + 1u;
 	if (pa_max > 218u) {
 		abisa_log('T', "ERR", "what=pa_size pa_max=%u limit=218", (unsigned int)pa_max);
 		err = -EMSGSIZE;
@@ -312,13 +312,17 @@ static int start_engine(bool can_sign)
 	uint16_t first_counter = 0;
 	bool resumed = true;
 
-	BUILD_ASSERT(TX_NUM_BIS * CONFIG_ABISA_TX_HASHES_PER_BIS <= ABISA_MAX_HASHES,
-		     "B x N hashes don't fit in one payload");
+	BUILD_ASSERT(TX_NUM_BIS * TX_V1_N <= ABISA_V1_MAX_HASHES,
+		     "B x N version 1 hashes don't fit in one payload");
+	BUILD_ASSERT(TX_NUM_BIS * TX_V2_N <= ABISA_V2_MAX_HASHES,
+		     "B x N version 2 hashes don't fit in one payload");
+	BUILD_ASSERT(TX_V2_N <= ABISA_V2_BUILD_WINDOWS &&
+			     TX_V2_N * ABISA_V2_FRAMES_PER_WINDOW * TX_SDU_LEN <=
+				     ABISA_V2_BUILD_OCTETS,
+		     "the builder can't buffer that many version 2 windows");
 	/* 36 + 2 x B octets: the BASE AD (base.len + 2) that create_source() yields for B BISes;
 	 * setup_advertising() checks the real size at run time. */
-	BUILD_ASSERT(36u + 2u * TX_NUM_BIS +
-			     ABISA_AD_SIZE(TX_NUM_BIS, CONFIG_ABISA_TX_HASHES_PER_BIS) + 1u <=
-			     218u,
+	BUILD_ASSERT(36u + 2u * TX_NUM_BIS + TX_AD_MAX + 1u <= 218u,
 		     "BASE + ABISA AD (+1 malformed test) exceeds 218-octet unchained AUX_SYNC_IND");
 	if (IS_ENABLED(CONFIG_ABISA_TX_RESUME)) {
 		/* Without a saved limit for this boot, don't sign: hashing stays off until a save
@@ -332,7 +336,9 @@ static int start_engine(bool can_sign)
 		.crypto = pa_writer_crypto(),
 		.broadcast_id = broadcast_id,
 		.num_bis = TX_NUM_BIS,
-		.hashes_per_bis = CONFIG_ABISA_TX_HASHES_PER_BIS,
+		.proto = CONFIG_ABISA_TX_PROTO,
+		.hashes_per_bis = TX_V1_N,
+		.v2_windows_per_bis = TX_V2_N,
 		.sdu_len = TX_SDU_LEN,
 		.sdu_interval_us = TX_SDU_US,
 		.queue_depth = CONFIG_ABISA_TX_QUEUE_DEPTH,

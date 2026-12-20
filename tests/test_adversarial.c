@@ -208,8 +208,8 @@ static int false_ok_of(const struct abisa_event *ev)
 	}
 	for (int w = 0; w < ev->hashes_per_bis; w++) {
 		ok += ev->results[w] == ABISA_H_OK;
-		for (int k = 0; k < (int)ABISA_FRAMES_PER_WINDOW; k++) {
-			int32_t o = ff + (int32_t)ABISA_FRAMES_PER_WINDOW * w + k;
+		for (int k = 0; k < (int)ABISA_V1_FRAMES_PER_WINDOW; k++) {
+			int32_t o = ff + (int32_t)ABISA_V1_FRAMES_PER_WINDOW * w + k;
 
 			if (o >= 0 && o < MAXS && g_altered[o]) {
 				altered++;
@@ -331,7 +331,9 @@ static void run(struct scen *sc)
 	static uint8_t old_ads[64][ABISA_MAX_AD_SIZE];
 	static size_t old_len[64];
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = sc->nb,
+	struct abisa_builder_cfg bcfg = {.version = ABISA_VERSION_1,
+					 .broadcast_id = BID,
+					 .num_bis = sc->nb,
 					 .hashes_per_bis = sc->n};
 	struct abisa_verifier_cfg vcfg = {.crypto = &crypto, .keys = (const uint8_t(*)[32])pub,
 					 .num_keys = 1, .on_event = on_event, .user = sc};
@@ -418,7 +420,7 @@ static void run(struct scen *sc)
 			sc->early_done++;
 		}
 		if ((f = fault_at(sc, FX_SKIPPAY, s)) != NULL) {
-			skippay_left = f->arg * (int)ABISA_FRAMES_PER_WINDOW * sc->n;
+			skippay_left = f->arg * (int)ABISA_V1_FRAMES_PER_WINDOW * sc->n;
 		}
 		if ((f = fault_at(sc, FX_FREEZE, s)) != NULL) {
 			freeze_until = s + f->arg;
@@ -533,7 +535,8 @@ static void run(struct scen *sc)
 		}
 		if (hash_off) {
 			pa_len = put_base(pa);
-			pa_len += abisa_wire_placeholder(sc->nb, sc->n, pa + pa_len, sizeof(pa) - pa_len);
+			pa_len += abisa_wire_placeholder(ABISA_VERSION_1, sc->nb, sc->n,
+							 pa + pa_len, sizeof(pa) - pa_len);
 		}
 		/* What the PA carries now, for a channel that delays it. */
 		if (pa_hist_n == 0 || pa_hist[(pa_hist_n - 1) % 64].len != pa_len ||
@@ -3389,7 +3392,8 @@ static void clock_jumps(const int64_t *times, unsigned int n)
 	uint8_t pa[300], sdu[SDU];
 	size_t pa_len = put_base(pa);
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
+	struct abisa_builder_cfg bcfg = {
+		.version = ABISA_VERSION_1, .broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
 	struct abisa_unsigned u;
 
 	scen_init(&sc);

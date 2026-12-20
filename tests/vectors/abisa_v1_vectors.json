@@ -980,12 +980,12 @@
       "note": "B = N = 255, in the 98-octet AD"
     },
     {
-      "name": "version2",
-      "ad": "61ffffff025634122d3c5b6a341203800104e78a42b7cfc3866649ad8bcc876a240daa01f626aac34ae7d6701a5f611abe852b859ab69b357d1434c05b4dfc2de419f9713e7fa6fcfc5029c3869f51b6cff56d967df6761f35dfd4675b8843733205",
+      "name": "version3",
+      "ad": "61ffffff035634122d3c5b6a341203800104e78a42b7cfc3866649ad8bcc876a240dc81b8cf18770fd9d99c25763db8de819ea1677ec4cff650b330f8c312355bd792651a66b565f1b4fe104f1f2565014aa34e58026a9362934bdaa84f3de090e0d",
       "ad_len": 98,
       "expected_broadcast_id": 1193046,
       "expect": "unsupported_version",
-      "note": "version 2, otherwise the v1 layout, re-signed with the test key"
+      "note": "version 3, otherwise the v1 layout, re-signed with the test key"
     },
     {
       "name": "version0",
@@ -1004,20 +1004,20 @@
       "note": "version 255, otherwise the v1 layout, re-signed with the test key"
     },
     {
-      "name": "version2_other_layout",
-      "ad": "27ffffff020d93e3db02983f04068bf75ae4493524d4cb9b01981a9d18db397fa682e68418c109dd",
+      "name": "version3_other_layout",
+      "ad": "27ffffff03e72ec1ee1b89b17f73614f9fb9010e23698f6a40f43ac29d94239b06f2108e1d259ede",
       "ad_len": 40,
       "expected_broadcast_id": 1193046,
       "expect": "unsupported_version",
-      "note": "version 2 in a 40-octet AD that has no v1 layout (version before the v1 rules, I11)"
+      "note": "version 3 in a 40-octet AD that has no v1 layout (version before the v1 rules, I11)"
     },
     {
-      "name": "interp_version2_truncated",
-      "ad": "61ffffff025634122d3c5b6a341203800104e78a42b7cfc3866649ad8bcc876a240daa01f626aac34ae7d6701a5f611abe852b859ab69b357d1434c0",
+      "name": "interp_version3_truncated",
+      "ad": "61ffffff035634122d3c5b6a341203800104e78a42b7cfc3866649ad8bcc876a240dc81b8cf18770fd9d99c25763db8de819ea1677ec4cff650b330f",
       "ad_len": 60,
       "expected_broadcast_id": 1193046,
       "expect": "malformed_length",
-      "note": "version 2, cut to 60 of 98 octets: truncation is checked before the version (I11, I12)"
+      "note": "version 3, cut to 60 of 98 octets: truncation is checked before the version (I11, I12)"
     },
     {
       "name": "sig_bitflip_first_octet",
@@ -1398,12 +1398,12 @@
       "note": "BASE, then the ABISA AD with a signature bit flipped"
     },
     {
-      "name": "base_then_abisa_version2",
-      "pa": "25165118409c00010106000000000a020103020201030428000403020400010605030100000061ffffff025634122d3c5b6a341203800104e78a42b7cfc3866649ad8bcc876a240daa01f626aac34ae7d6701a5f611abe852b859ab69b357d1434c05b4dfc2de419f9713e7fa6fcfc5029c3869f51b6cff56d967df6761f35dfd4675b8843733205",
+      "name": "base_then_abisa_version3",
+      "pa": "25165118409c00010106000000000a020103020201030428000403020400010605030100000061ffffff035634122d3c5b6a341203800104e78a42b7cfc3866649ad8bcc876a240dc81b8cf18770fd9d99c25763db8de819ea1677ec4cff650b330f8c312355bd792651a66b565f1b4fe104f1f2565014aa34e58026a9362934bdaa84f3de090e0d",
       "pa_len": 136,
       "ad_offset": 38,
       "expect": "unsupported_version",
-      "note": "BASE, then a version-2 ABISA AD"
+      "note": "BASE, then a version-3 ABISA AD"
     },
     {
       "name": "base_then_abisa_b1_n44",

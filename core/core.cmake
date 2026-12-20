@@ -22,6 +22,7 @@ set(ABISA_CORE_SOURCES
   ${ABISA_CORE_DIR}/src/abisa_builder.c
   ${ABISA_CORE_DIR}/src/abisa_verifier.c
   ${ABISA_CORE_DIR}/src/abisa_track.c
+  ${ABISA_CORE_DIR}/src/abisa_track2.c
 )
 set(ABISA_CRYPTO_OPENSSL_SOURCES ${ABISA_CORE_DIR}/crypto/abisa_crypto_openssl.c)
 set(ABISA_CRYPTO_PSA_SOURCES ${ABISA_CORE_DIR}/crypto/abisa_crypto_psa.c)

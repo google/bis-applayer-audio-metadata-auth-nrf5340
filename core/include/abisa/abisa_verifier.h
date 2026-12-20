@@ -19,6 +19,11 @@
  * when no benign event explains what it sees; everything else is "can't
  * verify" with a reason. See docs/verifier.md.
  *
+ * It verifies payload versions 1 and 2. Version 1 payloads go through the
+ * shift trellis (abisa_track.c). Version 2 payloads are matched window by
+ * window against the raw frames kept for them (abisa_track2.c), and every
+ * 100ms of audio that plays without a verified hash costs coverage credit.
+ *
  * Portable C99: no Zephyr, no heap, no clock calls (time is an argument).
  */
 #ifndef ABISA_VERIFIER_H
@@ -44,6 +49,30 @@ extern "C" {
 #define ABISA_PA_LOG 48u
 #define ABISA_MAX_KEYS 4u
 #define ABISA_SLIP_HIST 16u
+
+/* Version 2: raw SDUs are kept this many slots back (a power of 2, <= ABISA_HIST). */
+#ifndef ABISA_V2_RAW_SLOTS
+#define ABISA_V2_RAW_SLOTS 128u
+#endif
+/* Version 2: the longest SDU it keeps and can verify (LC3 16_2_1 has 40 octets). */
+#ifndef ABISA_V2_MAX_SDU
+#define ABISA_V2_MAX_SDU 80u
+#endif
+#define ABISA_V2_MAX_PENDING 4u /* version 2 payloads awaiting their frames */
+#define ABISA_V2_MAX_CAND 24u   /* positions tried for one window while anchored */
+#define ABISA_V2_MAX_GRIDS 16u  /* readings of the losses and pauses since the anchor */
+#define ABISA_V2_SEARCH 112u    /* positions tried for one payload when searching */
+#define ABISA_V2_MEMO 24u       /* window hashes remembered per payload */
+/*
+ * Version 2 coverage credit: C0 = 10 windows of 100ms (1 s). A verified
+ * window adds 1 (up to C0); 100ms of played audio without a verified hash
+ * takes 1 away; at 0 the stream is no longer vouched for.
+ */
+#define ABISA_V2_CREDIT_MAX 10u
+
+/* Payload versions a verifier accepts (abisa_verifier_cfg.versions). */
+#define ABISA_ACCEPT_V1 0x01u
+#define ABISA_ACCEPT_V2 0x02u
 
 enum abisa_sdu_status {
 	ABISA_SDU_UNKNOWN = 0, /* internal: not received */
@@ -84,7 +113,7 @@ enum abisa_alert {
 enum abisa_info {
 	ABISA_INFO_HASH_OFF = 0,      /* placeholder seen */
 	ABISA_INFO_NO_ABISA,           /* PA without any ABISA AD */
-	ABISA_INFO_UNSUPPORTED,       /* payload version other than 1 */
+	ABISA_INFO_UNSUPPORTED,       /* a payload version it doesn't verify */
 	ABISA_INFO_LOCKED,            /* alignment unique */
 	ABISA_INFO_AMBIGUOUS,         /* several alignments fit (value = count) */
 	ABISA_INFO_UNLOCKED,          /* segment break: re-acquiring */
@@ -96,6 +125,9 @@ enum abisa_info {
 	ABISA_INFO_COUNTER_BACK,      /* newer timestamp, older counter: broadcaster restart? */
 	ABISA_INFO_LAG_MISMATCH,      /* placed outside the lag window (value = offset, slots) */
 	ABISA_INFO_CRYPTO_ERROR,      /* crypto backend error while verifying (value = code) */
+	ABISA_INFO_CREDIT,            /* version 2 coverage credit went down, or left 0
+				       * (value = credit, 0..10) */
+	ABISA_INFO_VERSION,           /* the payload version changed (value = version) */
 	ABISA_INFO_COUNT
 };
 
@@ -109,17 +141,25 @@ struct abisa_event {
 	enum abisa_event_type type;
 	int64_t time_us;
 	/* PAYLOAD (and the payload an ALERT refers to, if any) */
-	uint16_t counter;
+	uint8_t version;     /* payload version, 0 if the event has no payload */
+	uint16_t counter;    /* as sent: 16 bits in version 1, 8 bits in version 2 */
 	uint32_t timestamp;
 	uint16_t lag_field;
 	uint8_t num_bis;
 	uint8_t hashes_per_bis;
 	bool placed;
 	int64_t start_slot;  /* slot of window 0 on the chosen alignment */
-	int16_t shift;       /* shift of the last window, slots */
+	int16_t shift;       /* version 1: shift of the last window; version 2: slots it sits
+			      * after the position its counter predicted */
 	uint8_t results[ABISA_MAX_HASHES]; /* enum abisa_hash_result, AD order */
-	const uint8_t *pa_hashes; /* B x N 4-octet PA hashes in AD order (PAYLOAD), or NULL */
-	int8_t win_shift[ABISA_MAX_HASHES]; /* window w slot offset from start_slot + 5*w */
+	const uint8_t *pa_hashes; /* B x N PA hashes of 4 (version 1) or 8 (version 2) octets
+				   * in AD order (PAYLOAD), or NULL */
+	int8_t win_shift[ABISA_MAX_HASHES]; /* version 1: window w slot offset from
+					     * start_slot + 5*w */
+	const uint8_t *rx_hashes; /* version 2 PAYLOAD: the hashes computed from the received
+				   * frames, 8 octets each in AD order, or NULL */
+	uint32_t rx_mask;    /* version 2: bit i set if rx_hashes holds hash i */
+	uint8_t credit;      /* version 2 PAYLOAD: coverage credit after it, 0..10 */
 	/* ALERT */
 	enum abisa_alert alert;
 	uint8_t window;
@@ -140,6 +180,12 @@ struct abisa_counts {
 	uint32_t slips;
 	uint32_t gaps;
 	int64_t first_ok_us;    /* time of the first verified hash, -1 if none */
+	/* Version 2 coverage credit. */
+	uint32_t windows_ok;    /* 100ms windows verified on every BIS */
+	uint32_t frames_unverified; /* frames (10ms) played without a verified hash */
+	uint32_t credit_out;    /* times the credit reached 0 */
+	uint8_t credit;         /* current credit, 0..10 */
+	uint8_t credit_min;     /* lowest credit since the counts were cleared */
 };
 
 struct abisa_verifier_cfg {
@@ -155,6 +201,13 @@ struct abisa_verifier_cfg {
 	uint8_t slips_per_s;        /* 2: more is reported as an anomaly */
 	uint8_t unplaced_to_tamper; /* 2 consecutive unplaceable payloads with all frames */
 	uint32_t replay_forget_s;   /* 43200 (12 h) after an ID's last payload */
+	/*
+	 * Payload versions to accept: ABISA_ACCEPT_V1 | ABISA_ACCEPT_V2 (0 selects
+	 * both). A version left out reads as unsupported (can't verify). With
+	 * ABISA_ACCEPT_V2 alone, the coverage credit runs from the join; with
+	 * both, from the stream's first version 2 payload.
+	 */
+	uint8_t versions;
 };
 
 /* Parameters of the synced stream, from the BASE, BIGInfo and PA sync. */
@@ -172,7 +225,8 @@ struct abisa_slot_entry {
 	int64_t slot;
 	uint8_t st[ABISA_MAX_BIS];   /* enum abisa_sdu_status */
 	uint8_t wst[ABISA_MAX_BIS];  /* window starting here: 0 pending, 1 hashed, 2 none */
-	uint8_t h[ABISA_MAX_BIS][ABISA_HASH_LEN];
+	uint8_t h[ABISA_MAX_BIS][ABISA_V1_HASH_LEN]; /* its version 1 hash */
+	uint8_t acct;                /* version 2 credit: internal state of the slot */
 };
 
 struct abisa_sdu_ring {
@@ -215,9 +269,12 @@ struct abisa_hyp {
 struct abisa_replay {
 	bool used;
 	bool have_last;
+	uint8_t version;           /* an entry per Broadcast ID and payload version */
+	uint8_t key;               /* version 2: and per trusted key */
 	uint32_t bid;
-	uint32_t ts_max;
+	uint32_t ts_max;           /* version 2: the newest accepted (Timestamp, Counter) */
 	uint16_t ctr_max;
+	int64_t run;               /* version 2: its running payload number */
 	int64_t last_us;
 	uint8_t n;
 	uint8_t head;
@@ -229,6 +286,30 @@ struct abisa_pa_rec {
 	int64_t slot;
 	int64_t time_us;
 	uint8_t kind;  /* internal */
+};
+
+/* A version 2 payload waiting for its frames. */
+struct abisa_v2_memo {
+	int64_t slot;              /* first frame slot of the window hashed */
+	uint8_t w;
+	uint8_t bis;
+	uint8_t eq;                /* its hash equals the payload's */
+	uint8_t h[ABISA_V2_HASH_LEN];
+};
+
+struct abisa_v2_pending {
+	bool used;
+	uint8_t missed_pa;
+	struct abisa_payload p;
+	int64_t run;               /* running payload number */
+	int64_t t_slot;            /* receiver slot when it arrived */
+	int64_t arrival_us;
+	int64_t tried;             /* newest slot received when it was last tried, or none */
+	uint8_t rx[ABISA_V2_MAX_HASHES][ABISA_V2_HASH_LEN]; /* hashes of the received frames */
+	uint32_t rx_mask;
+	struct abisa_v2_memo memo[ABISA_V2_MEMO];
+	uint8_t memo_n;
+	uint8_t memo_i;
 };
 
 struct abisa_dp_out {
@@ -249,6 +330,7 @@ struct abisa_verifier {
 	struct abisa_verifier_cfg cfg;
 	struct abisa_stream stream;
 	bool running;
+	uint8_t stream_version;    /* version of the payloads accepted last, 0 before any */
 	struct abisa_counts counts;
 
 	/* slot timeline */
@@ -281,6 +363,7 @@ struct abisa_verifier {
 	 * none), so the frozen-PA check can count beyond the ABISA_HIST window. */
 	int64_t frozen_evicted_frames;
 	int64_t frozen_evicted_to;
+	uint8_t newest_key;        /* trusted key that signed the newest payload */
 	uint8_t rejected_ad[256];  /* last AD rejected (signature, ID, replay, malformed) */
 	uint16_t rejected_len;
 	uint8_t rejected_kind;     /* enum abisa_alert of the last rejected AD */
@@ -290,9 +373,7 @@ struct abisa_verifier {
 	bool crypto_err_reported;
 	struct abisa_replay replay[ABISA_REPLAY_IDS];
 
-	/* tracking */
-	struct abisa_tracked tracked[ABISA_MAX_TRACKED];
-	struct abisa_hyp hyp[ABISA_MAX_HYP];
+	/* tracking (version 1 scalars; arrays share union u with version 2 below) */
 	uint8_t n_hyp;
 	bool seg_break;            /* re-acquire on the next payload */
 	bool locked;               /* one anchored hypothesis (LOCKED reported) */
@@ -308,14 +389,47 @@ struct abisa_verifier {
 	uint8_t track_n;
 	int64_t slip_times[ABISA_SLIP_HIST]; /* recent slip slots, for the anomaly check */
 
-	/* scratch for the trellis: states are shift x post-excuse x pending slip state */
+	/* version 2 scalars (raw frames and pending payloads live in union u below) */
+	bool v2_active;            /* the stream carries version 2: the credit runs */
+	bool v2_anchored;          /* a distinctive match fixed where the windows are */
+	uint8_t v2_b;              /* B and N of the version 2 sequence */
+	uint8_t v2_n;
+	uint8_t v2_unplaced;       /* unanchored payloads in a row found nowhere */
+	uint8_t v2_lost;           /* anchored payloads in a row not found where expected */
+	uint8_t v2_debt;           /* unverified frames not yet worth one credit, 0..9 */
+	uint8_t v2_gain;           /* verified frames not yet worth one credit, 0..9 */
+	uint8_t v2_credit;
+	int64_t v2_anchor_g;       /* the anchor: window index run x N + w, and ... */
+	int64_t v2_anchor_end;     /* ... the slot after its last frame */
+	int64_t v2_acct_next;      /* first slot the credit hasn't accounted for */
+	int64_t v2_tile_run;       /* the last payload whose newest window was found ... */
+	int64_t v2_tile_end;       /* ... and the slot after that window's last frame */
+	uint32_t v2_hashes;        /* SHA-256 runs so far (cost, for tests and profiling) */
 	uint32_t trellis_runs;     /* trellis runs so far (cost, for tests and profiling) */
-	struct abisa_dp_out dp[ABISA_MAX_HYP];
-	struct abisa_dp_out dp_scratch;
-	uint8_t dp_prev[ABISA_DP_MAX_WIN][8 * (2 * ABISA_DP_RANGE + 1)];
-	uint8_t dp_tr[ABISA_DP_MAX_WIN][8 * (2 * ABISA_DP_RANGE + 1)];
-	int8_t dp_tn[ABISA_DP_MAX_WIN][8 * (2 * ABISA_DP_RANGE + 1)];
-	uint8_t dp_obs[ABISA_DP_MAX_WIN][2 * ABISA_DP_RANGE + 1][ABISA_MAX_BIS];
+
+	/*
+	 * Version-specific tracker storage. A stream runs version 1 or version 2 at a
+	 * time, never both: before the first PA arrives (stream_version == 0), u.v2
+	 * holds incoming raw SDUs while u.v1 is unused; switching into version 1 or
+	 * version 2 closes the outgoing arm and zeroes the incoming one.
+	 */
+	union {
+		struct {
+			struct abisa_tracked tracked[ABISA_MAX_TRACKED];
+			struct abisa_hyp hyp[ABISA_MAX_HYP];
+			struct abisa_dp_out dp[ABISA_MAX_HYP];
+			struct abisa_dp_out dp_scratch;
+			uint8_t dp_prev[ABISA_DP_MAX_WIN][8 * (2 * ABISA_DP_RANGE + 1)];
+			uint8_t dp_tr[ABISA_DP_MAX_WIN][8 * (2 * ABISA_DP_RANGE + 1)];
+			int8_t dp_tn[ABISA_DP_MAX_WIN][8 * (2 * ABISA_DP_RANGE + 1)];
+			uint8_t dp_obs[ABISA_DP_MAX_WIN][2 * ABISA_DP_RANGE + 1][ABISA_MAX_BIS];
+		} v1;
+		struct {
+			uint16_t len[ABISA_MAX_BIS][ABISA_V2_RAW_SLOTS]; /* 0: not kept */
+			uint8_t raw[ABISA_MAX_BIS][ABISA_V2_RAW_SLOTS][ABISA_V2_MAX_SDU];
+			struct abisa_v2_pending pend[ABISA_V2_MAX_PENDING];
+		} v2;
+	} u;
 };
 
 int abisa_verifier_init(struct abisa_verifier *v, const struct abisa_verifier_cfg *cfg);
@@ -342,13 +456,16 @@ void abisa_rx_tick(struct abisa_verifier *v, int64_t now_us);
 
 const struct abisa_counts *abisa_verifier_counts(const struct abisa_verifier *v);
 
+/* The version 2 coverage credit, 0..ABISA_V2_CREDIT_MAX (full while it doesn't run). */
+uint8_t abisa_verifier_credit(const struct abisa_verifier *v);
+
 /*
- * Read the 4-octet window hash computed from the 5 received frames starting at
- * slot on BIS index bis (0-based). Returns false if those frames were not all
- * received valid or have scrolled out of the 512-slot history.
+ * Read the 4-octet version 1 window hash computed from the 5 received frames
+ * starting at slot on BIS index bis (0-based). Returns false if those frames
+ * were not all received valid or have scrolled out of the 512-slot history.
  */
 bool abisa_verifier_window_hash(const struct abisa_verifier *v, uint8_t bis, int64_t slot,
-			       uint8_t out[ABISA_HASH_LEN]);
+			       uint8_t out[ABISA_V1_HASH_LEN]);
 
 const char *abisa_hash_result_str(enum abisa_hash_result r);
 char abisa_hash_result_char(enum abisa_hash_result r);

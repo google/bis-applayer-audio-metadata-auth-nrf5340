@@ -42,8 +42,12 @@
 #define ABISA_TX_MAX_SPACING_MS 10000u
 #define ABISA_TX_MAX_DURATION_MS 600000u
 
-/* Apply defaults to a fault request and check its ranges. Returns 0 or -EINVAL. */
-int abisa_tx_fault_check(struct abisa_tx_fault_req *r, uint8_t num_bis, uint8_t hashes_per_bis);
+/*
+ * Apply defaults to a fault request and check its ranges against the payload
+ * version being built and its N. Returns 0 or -EINVAL.
+ */
+int abisa_tx_fault_check(struct abisa_tx_fault_req *r, uint8_t version, uint8_t num_bis,
+			 uint8_t hashes_per_bis);
 
 /* The content of a frame that is hashed but never sent (skippay). */
 void abisa_tx_synth_sdu(uint32_t ordinal, uint8_t bis, uint8_t *out, uint16_t len);

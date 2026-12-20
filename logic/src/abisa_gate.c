@@ -377,6 +377,7 @@ void abisa_gate_source(struct abisa_gate *g, bool have, uint32_t broadcast_id, u
 
 		g->broadcast_id = broadcast_id;
 		g->authenticated = true;
+		g->credit_out = false;
 		g->streak = 0;
 		for (uint8_t i = 0; i < ABISA_GATE_MAX_BUDS; i++) {
 			forget_src(&g->bud[i]);
@@ -408,7 +409,7 @@ void abisa_gate_payload(struct abisa_gate *g, bool fully_verified, bool tampered
 	if (g->streak < UINT8_MAX) {
 		g->streak++;
 	}
-	if (g->streak >= g->cfg.reauth_payloads) {
+	if (g->streak >= g->cfg.reauth_payloads && !g->credit_out) {
 		g->authenticated = true;
 		g->streak = 0;
 		g->reauths++;
@@ -421,6 +422,19 @@ void abisa_gate_payload(struct abisa_gate *g, bool fully_verified, bool tampered
 void abisa_gate_alert(struct abisa_gate *g, int64_t now_us)
 {
 	deauthenticate(g, "alert", now_us);
+}
+
+void abisa_gate_credit(struct abisa_gate *g, uint8_t credit, int64_t now_us)
+{
+	const bool out = credit == 0;
+
+	if (out && !g->credit_out) {
+		/* 1 s of audio played without a verified hash: no longer vouched for. */
+		g->credit_out = true;
+		deauthenticate(g, "credit", now_us);
+	} else {
+		g->credit_out = out;
+	}
 }
 
 void abisa_gate_bud_link(struct abisa_gate *g, uint8_t bud, bool linked, int64_t now_us)

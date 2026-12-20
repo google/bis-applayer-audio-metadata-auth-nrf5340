@@ -78,17 +78,41 @@ config ABISA_TX_NUM_BIS
 	default 1
 	range 1 2
 
+config ABISA_TX_PROTO
+	int "Payload version at boot (1 or 2)"
+	default 2
+	range 1 2
+	help
+	  The ABISA payload version the broadcaster starts with: 2 (salted
+	  truncated SHA-256 over 100ms windows, the default) or 1 (AES-128-CMAC
+	  over 50ms windows, for receivers that only know version 1).
+	  "abisa proto 1|2" switches while it streams; the switch is not kept
+	  across a reset.
+
 config ABISA_TX_HASHES_PER_BIS
-	int "Hashes per BIS in each payload (N)"
+	int "Version 1: hashes per BIS in each payload (N)"
 	default 4
 	range 1 24 if ABISA_TX_NUM_BIS = 1
 	range 1 11 if ABISA_TX_NUM_BIS = 2
 	help
-	  Hashes per BIS in each periodic advertising payload. While the ABISA
-	  v1 format allows up to 43 total hashes (B x N <= 43), an unchained
-	  AUX_SYNC_IND carrying the 35-octet BIGInfo ACAD leaves 218 octets for
-	  AdvData (BASE + ABISA AD + 1 octet for the malformed len+1 test),
-	  capping unchained TX at 24 (B=1) or 11 (B=2).
+	  Version 1 hashes (50ms windows) per BIS in each periodic advertising
+	  payload. While the ABISA v1 format allows up to 43 total hashes
+	  (B x N <= 43), an unchained AUX_SYNC_IND carrying the 35-octet BIGInfo
+	  ACAD leaves 218 octets for AdvData (BASE + ABISA AD + 1 octet for the
+	  malformed len+1 test), capping unchained TX at 24 (B=1) or 11 (B=2).
+
+config ABISA_TX_V2_WINDOWS_PER_BIS
+	int "Version 2: 100ms windows per BIS in each payload (N)"
+	default 2
+	range 1 6 if ABISA_TX_NUM_BIS = 1
+	range 1 5 if ABISA_TX_NUM_BIS = 2
+	help
+	  Version 2 hashes (100ms windows of 10 frames) per BIS in each periodic
+	  advertising payload: 2 gives the 200ms payload of the specification
+	  (a 98-octet AD for 1 BIS, the size of the version 1 AD at N = 4). The
+	  format allows B x N <= 21; the builder buffers the raw frames of up to
+	  6 windows per BIS, and the 218 octets of unchained AdvData cap 2 BISes
+	  at 5.
 
 config ABISA_TX_PA_INTERVAL_MS
 	int "Periodic advertising interval [ms]"
@@ -161,7 +185,7 @@ choice ABISA_TX_SIGNAL
 	default ABISA_TX_SIGNAL_VARIED
 
 config ABISA_TX_SIGNAL_VARIED
-	bool "varied: melody over an LFSR noise floor, no 5-frame window repeats"
+	bool "varied: melody over an LFSR noise floor, no window repeats"
 
 config ABISA_TX_SIGNAL_TONE
 	bool "tone: identical frames"

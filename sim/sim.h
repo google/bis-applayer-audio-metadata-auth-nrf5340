@@ -76,8 +76,10 @@ struct sim_cfg {
 	int64_t duration_us;
 
 	/* broadcaster */
+	uint8_t proto;                     /* payload version: 1 or 2 */
 	uint8_t num_bis;
-	uint8_t hashes_per_bis;
+	uint8_t hashes_per_bis;            /* N of version 1 */
+	uint8_t v2_windows;                /* N of version 2 */
 	uint8_t queue_depth;
 	uint8_t sent_lag;
 	uint8_t ctlr_depth;
@@ -94,9 +96,14 @@ struct sim_cfg {
 	double pa_loss;
 	double unreported;                 /* lost SDUs the receiver never reports */
 	int32_t rx_ppm;                    /* receiver clock error */
+	double ber;                        /* bit error rate: a PDU with a bit error is lost */
+	uint8_t bis_tx;                    /* times a BIS PDU is sent (lost if all are) */
 
 	/* receiver */
 	bool gate;
+	bool null_lost;                    /* events without a frame are reported lost, as the
+					    * SoftDevice Controller does, not empty */
+	uint8_t rx_versions;               /* ABISA_ACCEPT_V1 | ABISA_ACCEPT_V2; 0: both */
 
 	/* output */
 	const char *log_dir;               /* tx.log and asst.log, or NULL */
@@ -129,6 +136,10 @@ bool sim_fault_idle(struct sim *s);               /* no fault armed or active */
 void sim_hash(struct sim *s, bool on);
 void sim_lag(struct sim *s, bool on);
 void sim_blackout(struct sim *s, uint32_t ms);
+void sim_pa_blackout(struct sim *s, uint32_t ms); /* PA reports only; the frames get through */
+void sim_null_lost(struct sim *s, bool on);       /* the receiver reports empty events as lost */
+/* The channel's loss rates from now on (scenario phases); negative leaves one as it is. */
+void sim_channel(struct sim *s, double sdu_loss, double pa_loss);
 void sim_rx_join(struct sim *s);
 void sim_rx_leave(struct sim *s);
 bool sim_rx_joined(const struct sim *s);
@@ -136,6 +147,8 @@ bool sim_tx_lag_on(const struct sim *s);
 bool sim_tx_hash_on(const struct sim *s);
 void sim_tx_status(struct sim *s, struct abisa_tx_status *st);
 const struct abisa_counts *sim_rx_counts(const struct sim *s);
+uint8_t sim_rx_credit(const struct sim *s);        /* the version 2 coverage credit */
+bool sim_gate_authenticated(const struct sim *s);  /* the gate's desired state */
 
 struct sim_stats {
 	uint64_t iso_events;
@@ -151,10 +164,41 @@ struct sim_stats {
 	uint32_t joins;
 	uint32_t gate_deauths;
 	uint32_t gate_reauths;
+	uint32_t credit_deauths;  /* of gate_deauths: the coverage credit ran out */
+	uint32_t windows_ok;      /* version 2 windows the verifier verified ... */
+	uint32_t ref_windows;     /* ... and those the credit's reference did */
 	uint32_t bass_writes;
 };
 
 const struct sim_stats *sim_stats(const struct sim *s);
+/* The reference coverage credit's counts, or NULL when it doesn't run (version 1). */
+const struct oracle_stats *sim_ref_stats(const struct sim *s);
+
+/* ---- the coverage credit's reference (sim_oracle.c) ---- */
+
+struct sim_oracle;
+
+struct oracle_stats {
+	uint32_t frames_verified;
+	uint32_t frames_unverified;
+	uint32_t ran_out;  /* times the credit reached 0 */
+	uint8_t lowest;
+};
+
+struct sim_oracle *oracle_new(const struct sim_cfg *cfg, uint32_t bid,
+			      const struct abisa_crypto *crypto, const uint8_t *pub,
+			      struct sim_score *sc);
+void oracle_free(struct sim_oracle *o);
+/* Broadcaster: a frame handed to the controller (returns its id), and a PA data write. */
+uint32_t oracle_tx_frame(struct sim_oracle *o, const struct abisa_buf *sdus, uint8_t num_bis);
+void oracle_tx_pa(struct sim_oracle *o, const uint8_t *ad, size_t len);
+/* Receiver: what it is told. fid: the frame the event carried, if `data`. */
+void oracle_rx_start(struct sim_oracle *o, int64_t t);
+void oracle_rx_stop(struct sim_oracle *o);
+void oracle_rx_slot(struct sim_oracle *o, int64_t t, int64_t k, bool data, uint32_t fid,
+		    const uint8_t *st);
+void oracle_rx_pa(struct sim_oracle *o, int64_t t, const uint8_t *pa, size_t len);
+const struct oracle_stats *oracle_stats(const struct sim_oracle *o);
 
 /* ---- scoring ---- */
 
@@ -165,7 +209,8 @@ enum sim_mark {
 	SIM_MARK_COUNT
 };
 
-struct sim_score *score_new(void);
+/* proto: the payload version, for the width of the counters (16 or 8 bits). */
+struct sim_score *score_new(uint8_t proto);
 void score_free(struct sim_score *sc);
 
 /* From the world. */
@@ -174,7 +219,20 @@ void score_rx_pa(struct sim_score *sc, int64_t t, int32_t counter);
 void score_rx_event(struct sim_score *sc, int64_t t, const struct abisa_event *ev);
 void score_join(struct sim_score *sc, int64_t t, bool lag_on);
 void score_leave(struct sim_score *sc, int64_t t);
-void score_gate(struct sim_score *sc, int64_t t, bool deauth);
+/* credit: a deauthentication because the coverage credit ran out. */
+void score_gate(struct sim_score *sc, int64_t t, bool deauth, bool credit);
+/* The controller dropped a queued SDU: frames hashed, never sent. */
+void score_ctl_drop(struct sim_score *sc, int64_t t);
+/* The receiver got an ISO event without a frame it could use (lost on some BIS). */
+void score_rx_lost(struct sim_score *sc, int64_t t);
+/* The receiver hears nothing from t0 to t1. */
+void score_blackout(struct sim_score *sc, int64_t t0, int64_t t1);
+/* The reference coverage credit (sim_oracle.c) changed. */
+void score_ref_credit(struct sim_score *sc, int64_t t, uint8_t credit);
+/* Payloads written while a receiver was joined, and how many of them a PA report carried. */
+void score_payloads_rx(const struct sim_score *sc, uint32_t *written, uint32_t *received);
+/* Alerts raised so far that no tamper fault explains (as A1 counts them). */
+size_t score_alerts(const struct sim_score *sc);
 void score_bud_bis(struct sim_score *sc, int64_t t, uint32_t bis_sync);
 
 /* From the scenario. */
@@ -188,7 +246,7 @@ struct score_req {
 	bool a3;              /* joins verify within 2 s */
 	bool a4;              /* every tamper fault detected with its class */
 	bool a5;              /* verifying again within 1 s */
-	bool a6;              /* gate */
+	bool a6;              /* gate, and in version 2 the coverage credit against its reference */
 	bool a9;              /* alarm latency */
 	bool content_faults;  /* frame faults must be detected (varied audio) */
 };

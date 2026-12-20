@@ -20,8 +20,24 @@ config ABISA_TX_NUM_BIS
 	int "BIS count"
 	default 1
 
+config ABISA_TX_PROTO
+	int "Payload version at boot"
+	default 2
+
+config ABISA_TX_HASHES_PER_BIS
+	int "Version 1 hashes per BIS"
+	default 4
+
+config ABISA_TX_V2_WINDOWS_PER_BIS
+	int "Version 2 windows per BIS"
+	default 2
+
 config TEST_PA_WRITER_CRYPTO_FAIL
 	bool "Inject crypto self-test failure in writer startup"
+	default n
+
+config TEST_PA_WRITER_NO_SHA
+	bool "A crypto backend without SHA-256 (the hash of payload version 2)"
 	default n
 
 source "Kconfig.zephyr"

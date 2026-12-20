@@ -22,7 +22,9 @@
  * alert deauthenticates them (Modify Source: PA sync on, BIS sync 0). They
  * re-authenticate after `reauth_payloads` consecutive fully verified
  * payloads; any payload that isn't fully verified resets the streak.
- * "Can't verify" never deauthenticates.
+ * "Can't verify" never deauthenticates by itself. With version 2 payloads
+ * the verifier's coverage credit bounds it: when 1 s of audio has played
+ * without a verified hash (credit 0), the buds are deauthenticated too.
  */
 #ifndef ABISA_GATE_H
 #define ABISA_GATE_H
@@ -96,6 +98,7 @@ struct abisa_gate {
 	uint32_t broadcast_id;
 	uint32_t bis_mask;       /* BISes to enable on the buds when authenticated */
 	bool authenticated;      /* desired state */
+	bool credit_out;         /* the version 2 coverage credit is at 0 */
 	uint8_t streak;          /* consecutive fully verified payloads while deauthenticated */
 	struct abisa_gate_bud bud[ABISA_GATE_MAX_BUDS];
 	uint32_t deauths;
@@ -124,6 +127,14 @@ void abisa_gate_payload(struct abisa_gate *g, bool fully_verified, bool tampered
 
 /* A tamper alert of any kind (frame-level or payload-level). */
 void abisa_gate_alert(struct abisa_gate *g, int64_t now_us);
+
+/*
+ * The verifier's version 2 coverage credit (abisa_verifier_credit()), 0..10:
+ * call it when the credit changes (ABISA_INFO_CREDIT) and before
+ * abisa_gate_payload() for a version 2 payload. At 0 the buds are
+ * deauthenticated ("why=credit"), and they stay so while it is 0.
+ */
+void abisa_gate_credit(struct abisa_gate *g, uint8_t credit, int64_t now_us);
 
 /* A bud is linked (connected, secure, BASS discovered) or gone. */
 void abisa_gate_bud_link(struct abisa_gate *g, uint8_t bud, bool linked, int64_t now_us);

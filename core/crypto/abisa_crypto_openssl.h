@@ -27,6 +27,8 @@ extern "C" {
 struct abisa_openssl {
 	void *mac;      /* EVP_MAC * */
 	void *mac_ctx;  /* EVP_MAC_CTX * */
+	void *md;       /* EVP_MD *, SHA-256 */
+	void *md_ctx;   /* EVP_MD_CTX * */
 	void *sign_key; /* EVP_PKEY *, or NULL */
 };
 
@@ -44,6 +46,10 @@ int abisa_openssl_public_key(const uint8_t seed[ABISA_KEY_LEN], uint8_t pub[ABIS
 /* Full AES-128-CMAC with any key, for known-answer tests. Returns 0 on success. */
 int abisa_openssl_cmac(struct abisa_openssl *o, const uint8_t key[16], const struct abisa_buf *parts,
 		      size_t n_parts, uint8_t mac[16]);
+
+/* Full 32-octet SHA-256 digest, for known-answer tests. Returns 0 on success. */
+int abisa_openssl_sha256(struct abisa_openssl *o, const struct abisa_buf *parts, size_t n_parts,
+			uint8_t digest[32]);
 
 #ifdef __cplusplus
 }

@@ -14,8 +14,9 @@
  * limitations under the License.
  *
  * The PA writer thread (docs/broadcaster.md). It makes
- * every PSA call of the broadcaster: the boot known-answer tests, the CMAC
- * of each 5-frame window and the Ed25519 signature of each payload (the PSA
+ * every PSA call of the broadcaster: the boot known-answer tests, the hash
+ * of each window (AES-CMAC over 5 frames in payload version 1, salted SHA-256
+ * over 10 in version 2) and the Ed25519 signature of each payload (the PSA
  * core isn't assumed thread-safe, and the TX thread must never wait for a
  * signature). It drives the writer side of the engine and writes the PA data:
  * the BASE, then the ABISA AD (up to 218 octets unchained in 1 AUX_SYNC_IND
@@ -62,7 +63,17 @@ static size_t base_ad_len;
 static uint32_t pa_len;
 
 static int no_cmac(void *ctx, const struct abisa_buf *parts, size_t n_parts,
-		   uint8_t out[ABISA_HASH_LEN])
+		   uint8_t out[ABISA_V1_HASH_LEN])
+{
+	ARG_UNUSED(ctx);
+	ARG_UNUSED(parts);
+	ARG_UNUSED(n_parts);
+	ARG_UNUSED(out);
+	return -1;
+}
+
+static int no_sha(void *ctx, const struct abisa_buf *parts, size_t n_parts,
+		  uint8_t out[ABISA_V2_HASH_LEN])
 {
 	ARG_UNUSED(ctx);
 	ARG_UNUSED(parts);
@@ -90,10 +101,13 @@ static void writer_thread(void *p1, void *p2, void *p3)
 
 	/* PSA init, signing key, known-answer tests: all in this thread. */
 	crypto_err = abisa_common_crypto_init(&psa, &ops, true);
-	can_sign = crypto_err == 0 && ops.cmac4 != NULL && ops.ed25519_sign != NULL;
+	/* Both hashes: "abisa proto" may switch the payload version while streaming. */
+	can_sign = crypto_err == 0 && ops.cmac4 != NULL && ops.sha256_8 != NULL &&
+		   ops.ed25519_sign != NULL;
 	if (!can_sign) {
 		/* Refuse to sign: the engine runs with hashing off. */
 		ops.cmac4 = no_cmac;
+		ops.sha256_8 = no_sha;
 		ops.ed25519_sign = no_sign;
 	}
 	k_sem_give(&crypto_done);

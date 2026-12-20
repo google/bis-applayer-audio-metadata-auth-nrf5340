@@ -222,7 +222,9 @@ static void run(struct scen *sc)
 	static uint8_t old_ads[64][ABISA_MAX_AD_SIZE];
 	static size_t old_len[64];
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = sc->nb,
+	struct abisa_builder_cfg bcfg = {.version = ABISA_VERSION_1,
+					 .broadcast_id = BID,
+					 .num_bis = sc->nb,
 					 .hashes_per_bis = sc->n};
 	struct abisa_verifier_cfg vcfg = {.crypto = &crypto, .keys = (const uint8_t(*)[32])pub,
 					 .num_keys = 1, .on_event = on_event, .user = sc};
@@ -270,7 +272,7 @@ static void run(struct scen *sc)
 			skip_left = f->arg;
 		}
 		if ((f = fault_at(sc, FX_SKIPPAY, s)) != NULL) {
-			skippay_left = f->arg * (int)ABISA_FRAMES_PER_WINDOW * sc->n;
+			skippay_left = f->arg * (int)ABISA_V1_FRAMES_PER_WINDOW * sc->n;
 		}
 		if ((f = fault_at(sc, FX_EARLY, s)) != NULL) {
 			early_left += f->arg; /* the controller drops the next arg hashed frames */
@@ -357,7 +359,7 @@ static void run(struct scen *sc)
 				ad[ABISA_OFF_NUM_HASH] = 0;
 			}
 			if (take_fault(sc, FX_VERSION, s)) {
-				ad[ABISA_OFF_VERSION] = 2;
+				ad[ABISA_OFF_VERSION] = 3; /* neither 1 nor 2: unsupported */
 			}
 			if (n_old > 10 && take_fault(sc, FX_REPLAY, s)) {
 				memcpy(ad, old_ads[(n_old - 10) % 64], old_len[(n_old - 10) % 64]);
@@ -377,7 +379,8 @@ static void run(struct scen *sc)
 		}
 		if (hash_off) {
 			pa_len = put_base(pa);
-			pa_len += abisa_wire_placeholder(sc->nb, sc->n, pa + pa_len, sizeof(pa) - pa_len);
+			pa_len += abisa_wire_placeholder(ABISA_VERSION_1, sc->nb, sc->n,
+							 pa + pa_len, sizeof(pa) - pa_len);
 		}
 		/* ---- air ---- */
 		if (late_left == 0 && (f = fault_at(sc, FX_LATE, s)) != NULL) {
@@ -796,7 +799,10 @@ static void test_altered_unplaced_n_gt_8(void)
 {
 	static struct abisa_verifier v;
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 10};
+	struct abisa_builder_cfg bcfg = {.version = ABISA_VERSION_1,
+					 .broadcast_id = BID,
+					 .num_bis = 1,
+					 .hashes_per_bis = 10};
 	struct n10_cap cap = {0};
 	struct abisa_verifier_cfg vcfg = {
 		.crypto = &crypto,
@@ -827,7 +833,7 @@ static void test_altered_unplaced_n_gt_8(void)
 		struct abisa_unsigned u;
 		size_t pa_len;
 
-		for (int f = 0; f < 10 * (int)ABISA_FRAMES_PER_WINDOW; f++) {
+		for (int f = 0; f < 10 * (int)ABISA_V1_FRAMES_PER_WINDOW; f++) {
 			uint32_t x = (ord + 1u) * 2654435761u;
 			struct abisa_buf buf = {.p = sdu, .len = SDU};
 
@@ -839,7 +845,7 @@ static void test_altered_unplaced_n_gt_8(void)
 			}
 			int done = abisa_builder_push(&b, ord++, &buf);
 
-			CHECK_EQ(done, f + 1 == 10 * (int)ABISA_FRAMES_PER_WINDOW ? 1 : 0);
+			CHECK_EQ(done, f + 1 == 10 * (int)ABISA_V1_FRAMES_PER_WINDOW ? 1 : 0);
 			if (p == 2) {
 				sdu[0] ^= 0xffu; /* every window mismatches -> unplaceable */
 			}
@@ -876,7 +882,7 @@ struct mock_crypto_ctx {
 };
 
 static int mock_cmac4(void *ctx, const struct abisa_buf *parts, size_t n_parts,
-		      uint8_t out[ABISA_HASH_LEN])
+		      uint8_t out[ABISA_V1_HASH_LEN])
 {
 	struct mock_crypto_ctx *m = ctx;
 
@@ -917,11 +923,13 @@ static void test_crypto_error_and_badsig_repeat(void)
 {
 	static struct abisa_verifier v;
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
+	struct abisa_builder_cfg bcfg = {
+		.version = ABISA_VERSION_1, .broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
 	struct mock_crypto_ctx mctx = {.inner = &crypto};
 	struct abisa_crypto mc = {
 		.ctx = &mctx,
 		.cmac4 = mock_cmac4,
+		.sha256_8 = crypto.sha256_8,
 		.ed25519_verify = mock_verify,
 		.ed25519_sign = NULL,
 	};
@@ -1021,7 +1029,8 @@ static void run_tentative_prune_case(bool alter_all_windows, struct tent_cap *ca
 {
 	static struct abisa_verifier v;
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
+	struct abisa_builder_cfg bcfg = {
+		.version = ABISA_VERSION_1, .broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
 	struct abisa_verifier_cfg vcfg = {
 		.crypto = &crypto,
 		.keys = (const uint8_t(*)[32])pub,
@@ -1167,7 +1176,8 @@ static void test_reset_mid_stream_and_rejected_classes(void)
 {
 	static struct abisa_verifier v;
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
+	struct abisa_builder_cfg bcfg = {
+		.version = ABISA_VERSION_1, .broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
 	struct b2b_cap cap = {0};
 	struct abisa_verifier_cfg vcfg = {
 		.crypto = &crypto,
@@ -1301,7 +1311,8 @@ static void test_missing_frames_periodic_single_alert(void)
 {
 	static struct abisa_verifier v;
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
+	struct abisa_builder_cfg bcfg = {
+		.version = ABISA_VERSION_1, .broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
 	struct b2b_cap cap = {0};
 	struct abisa_verifier_cfg vcfg = {
 		.crypto = &crypto,
@@ -1373,7 +1384,8 @@ static void test_shift_folding_large_drift(void)
 {
 	static struct abisa_verifier v;
 	struct abisa_builder b;
-	struct abisa_builder_cfg bcfg = {.broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
+	struct abisa_builder_cfg bcfg = {
+		.version = ABISA_VERSION_1, .broadcast_id = BID, .num_bis = 1, .hashes_per_bis = 4};
 	struct b2b_cap cap = {0};
 	struct abisa_verifier_cfg vcfg = {
 		.crypto = &crypto,
@@ -1429,7 +1441,7 @@ static void test_shift_folding_large_drift(void)
 	}
 	CHECK(v.n_hyp == 1);
 	CHECK(v.counts.slips >= 550);
-	CHECK(v.hyp[0].shift >= -1000 && v.hyp[0].shift <= 1000);
+	CHECK(v.u.v1.hyp[0].shift >= -1000 && v.u.v1.hyp[0].shift <= 1000);
 	abisa_verifier_stop(&v, now + 10000);
 	CHECK_EQ(cap.alerts[ABISA_ALERT_ALTERED], 0);
 	CHECK_EQ(cap.alerts[ABISA_ALERT_EXTRA_FRAMES], 0);
@@ -1445,7 +1457,7 @@ static void test_n1_sustained_alteration_and_frozen_gt_504(void)
 		static struct abisa_verifier v;
 		struct abisa_builder b;
 		struct abisa_builder_cfg bcfg = {
-			.broadcast_id = BID,
+			.version = ABISA_VERSION_1, .broadcast_id = BID,
 			.num_bis = 1,
 			.hashes_per_bis = 1,
 		};
@@ -1523,7 +1535,7 @@ static void test_n1_sustained_alteration_and_frozen_gt_504(void)
 		static struct abisa_verifier v;
 		struct abisa_builder b;
 		struct abisa_builder_cfg bcfg = {
-			.broadcast_id = BID,
+			.version = ABISA_VERSION_1, .broadcast_id = BID,
 			.num_bis = 2,
 			.hashes_per_bis = 4,
 		};

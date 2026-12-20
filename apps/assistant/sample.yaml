@@ -38,6 +38,14 @@ tests:
     build_only: true
     extra_configs:
       - CONFIG_ABISA_COMPANY_ID=0x1234
+  abisa.assistant.accept_v2:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_ASST_ACCEPT_V2=y
+  abisa.assistant.accept_v1:
+    build_only: true
+    extra_configs:
+      - CONFIG_ABISA_ASST_ACCEPT_V1=y
   abisa.assistant.no_gate:
     build_only: true
     extra_configs:

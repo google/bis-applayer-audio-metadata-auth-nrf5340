@@ -74,6 +74,7 @@ class ScopeApp {
       btnFaultReplay: document.getElementById('btnFaultReplay'),
       btnFaultFreeze: document.getElementById('btnFaultFreeze'),
       btnFaultClear: document.getElementById('btnFaultClear'),
+      selProto: document.getElementById('selProto'),
       selSignal: document.getElementById('selSignal'),
       selPaInterval: document.getElementById('selPaInterval'),
       btnTxHashToggle: document.getElementById('btnTxHashToggle'),
@@ -164,14 +165,19 @@ class ScopeApp {
     this._updateControlsState();
     this._startRenderLoop();
 
-    // Support ?demo=1, ?demo=showcase, ?demo=3dk, and ?mode=rx_only URL parameters.
+    // Support ?demo=1, ?demo=showcase, ?demo=3dk, ?proto=1|2, and ?mode=rx_only URL parameters.
     const params = new URLSearchParams(window.location.search);
     if (params.get('mode') === 'rx_only' || params.get('mode') === 'ba_only') {
       this.setMode('rx_only');
     }
+    const protoParam = params.get('proto');
+    const demoProto = protoParam === '1' ? 1 : 2;
+    if (protoParam === '1' || protoParam === '2') {
+      this.el.selProto.value = String(demoProto);
+    }
     const demoParam = params.get('demo');
     if (demoParam === '1' || demoParam === 'showcase' || demoParam === '3dk') {
-      this.startDemo(demoParam === 'showcase', demoParam === '3dk');
+      this.startDemo(demoParam === 'showcase', demoParam === '3dk', demoProto);
     }
   }
 
@@ -260,7 +266,8 @@ class ScopeApp {
       if (this.demo.running) {
         this.stopDemo();
       } else {
-        this.startDemo(this.el.chkAutoShowcase.checked, false);
+        const proto = this.el.selProto.value === '1' ? 1 : 2;
+        this.startDemo(this.el.chkAutoShowcase.checked, false, proto);
       }
     });
 
@@ -278,10 +285,10 @@ class ScopeApp {
       let ebText = '';
       for (const file of files) {
         const txt = await file.text();
-        if (/\bT\s+(?:PAY|FLT|INF|NOWR|STAT)\b/.test(txt)) {
+        if (/\bT\s+(?:PAY|PAYH|FLT|INF|NOWR|STAT)\b/.test(txt)) {
           txText += `${txt}\n`;
         }
-        if (/\b[AR]\s+(?:PAY|PAYH|ALR|GATE|SYNC|EAR|INF)\b/.test(txt)) {
+        if (/\b[AR]\s+(?:PAY|PAYH|ALR|GATE|SYNC|EAR|INF|STAT)\b/.test(txt)) {
           rxText += `${txt}\n`;
         }
         if (/\bE\s+(?:CONN|BASS|BUD|PA|BIG|AUD|ADV)\b/.test(txt)) {
@@ -320,6 +327,10 @@ class ScopeApp {
     this.el.btnFaultFreeze.addEventListener('click', () => this.sendCommand('TX', 'abisa fault freeze 6'));
     this.el.btnFaultClear.addEventListener('click', () => this.sendCommand('TX', 'abisa fault clear'));
 
+    this.el.selProto.addEventListener('change', () => {
+      const next = this.el.selProto.value === '1' ? '1' : '2';
+      this.sendCommand('TX', `abisa proto ${next}`);
+    });
     this.el.selSignal.addEventListener('change', () => {
       this.sendCommand('TX', `abisa signal ${this.el.selSignal.value}`);
     });
@@ -441,7 +452,7 @@ class ScopeApp {
     this.el.txControlGroup.style.opacity = isBaOnly && !this.serial.isConnected('TX') && !this.demo.running ? '0.45' : '1';
   }
 
-  startDemo(autoShowcase = false, withEarbud = false) {
+  startDemo(autoShowcase = false, withEarbud = false, proto = 2) {
     this.replayer.stop();
     this.model.resetData();
     this.model.setTxConnected(true);
@@ -452,7 +463,8 @@ class ScopeApp {
     this.el.btnDemo.textContent = 'Stop Demo';
     this.el.wrapAutoShowcase.classList.remove('hidden');
     this.el.chkAutoShowcase.checked = autoShowcase;
-    this.demo.start({ autoShowcase, withEarbud });
+    this.el.selProto.value = proto === 1 ? '1' : '2';
+    this.demo.start({ autoShowcase, withEarbud, proto });
     this._updateControlsState();
   }
 
@@ -587,6 +599,12 @@ class ScopeApp {
     if (this.model.eb.seenTelemetry && this.ebAdvOn !== this.model.eb.advOn) {
       this.ebAdvOn = this.model.eb.advOn;
       this.el.btnEbAdvToggle.textContent = this.ebAdvOn ? 'Adv: ON' : 'Adv: OFF';
+    }
+    if (this.model.tx.version === 1 || this.model.tx.version === 2) {
+      const protoStr = String(this.model.tx.version);
+      if (this.el.selProto.value !== protoStr) {
+        this.el.selProto.value = protoStr;
+      }
     }
     if (this.model.tx.signal) {
       const sigVal = this.model.tx.signal.split(/\s+/)[0];
@@ -756,6 +774,7 @@ class ScopeApp {
       this.el.btnFaultReplay,
       this.el.btnFaultFreeze,
       this.el.btnFaultClear,
+      this.el.selProto,
       this.el.selSignal,
       this.el.selPaInterval,
       this.el.btnTxHashToggle,

@@ -7,24 +7,35 @@ GitHub issue).
 
 ## Threat model and limits
 
-This repository is an evaluation and interoperability prototype, not production firmware. 2 known
-protocol-level limits are intentional in ABISA v1 and aren't implementation bugs:
+This repository is an evaluation and interoperability prototype, not production firmware.
 
-- **Unkeyed 4-octet AES-128-CMAC window hashes:** ABISA v1 computes each 5-frame window hash as the
-  first 4 octets of RFC 4493 AES-128-CMAC with an all-zero 16-octet key. CMAC was chosen because
-  AES-128, the block cipher under AES-CMAC, is widely available in Bluetooth Controllers. Because
-  the key is fixed and public, an attacker who can observe a genuine window and relay or substitute
-  audio can invert 1 aligned 16-octet block in `O(1)` (`~13` AES operations) to forge a matching
-  4-octet hash. The next planned protocol version replaces unkeyed 4-octet CMAC with a salted,
-  one-way truncated hash (such as salted truncated SHA-256 with `>= 8`-octet tags) within the same
-  per-BIS PA budget; changing from CMAC to SHA is transparent to the underlying Bluetooth transport
-  and architecture.
+**ABISA v2 (default, Proposal 9D)** replaces v1's unkeyed CMAC with salted 8-octet truncated
+SHA-256 (`SHA-256(salt_10B || audio_400B)`) and bounds unverified audio with a 1 s coverage credit
+that mutes the BASS earbud gate (`why=credit`) when PA is stripped, jammed, or replaced with an
+unsigned placeholder.
 
-- **Unsigned placeholder downgrade (`0xFFFF`):** An all-zero placeholder AD (`Company ID = 0xFFFF`,
-  `82 + 4k` octets, `1 <= k <= 43`), a missing ABISA AD, or an unsupported `Version != 1` marks a
-  segment break (`can't verify`) with 0 alerts and 0 gate deauthentications. This lets a legitimate
-  broadcaster toggle `abisa hash off` without falsely muting earbuds, so the reactive gate assumes
-  an attacker can't spoof Periodic Advertising with an unsigned placeholder AD.
+3 protocol-level limits remain relevant when interoperating with **ABISA v1 (Proposal 9B)**:
+
+- **Unkeyed 4-octet AES-128-CMAC window hashes (v1 only):** ABISA v1 computes each 5-frame window
+  hash as the first 4 octets of RFC 4493 AES-128-CMAC with an all-zero 16-octet key. CMAC was
+  chosen because AES-128, the block cipher under AES-CMAC, is widely available in Bluetooth
+  Controllers. Because the key is fixed and public, an attacker who can observe a genuine window
+  and relay or substitute audio can invert 1 aligned 16-octet block in `O(1)` (`~13` AES
+  operations) to forge a matching 4-octet hash. Use ABISA v2 (salted truncated SHA-256) whenever
+  both peers support it.
+
+- **Unsigned placeholder downgrade (`0xFFFF`, v1 only):** On a v1 stream, an all-zero placeholder AD
+  (`Company ID = 0xFFFF`, `82 + 4k` octets, `1 <= k <= 43`), a missing ABISA AD, or an unsupported
+  `Version` marks a segment break (`can't verify`) with 0 alerts and 0 gate deauthentications. On a
+  v2 stream, coverage credit drains to 0 and deauthenticates the gate after about 1 s of unverified
+  audio.
+
+- **Version downgrade when both v1 and v2 are accepted:** By default (`CONFIG_ABISA_ASST_ACCEPT_BOTH=y`),
+  `apps/assistant` accepts both v1 and v2 for backward compatibility, starting coverage credit at
+  the first v2 payload and stopping it if the stream switches to v1. For deployments that require
+  salted SHA-256 and coverage-credit enforcement from stream join, build the assistant with
+  `-DCONFIG_ABISA_ASST_ACCEPT_V2=y` (so v1 payloads classify as `unsupported` and credit drains on
+  any unverified join).
 
 ## Public Interoperability Test Key Warning
 
@@ -33,7 +44,7 @@ anchor, provisions the broadcaster's private Ed25519 signing key, and distribute
 keys to receivers and Broadcast Assistants.
 
 By default (`CONFIG_ABISA_TEST_KEY=y`), `apps/broadcaster` signs with and `apps/assistant` trusts a
-**public** Ed25519 interoperability test key pair (seed fixed by the v1 reference vectors):
+**public** Ed25519 interoperability test key pair (seed fixed by the v1 and v2 reference vectors):
 
 - **Seed (ASCII):** `BMR hash PA test key, NOT SECRET`
 

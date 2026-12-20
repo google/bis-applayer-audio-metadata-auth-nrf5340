@@ -24,6 +24,7 @@ target_sources(app PRIVATE
   src/main.c
   src/stubs.c
   ${ABISA_ROOT}/apps/broadcaster/src/pa_writer.c
+  ${ABISA_ROOT}/core/src/abisa_wire.c
 )
 
 target_compile_definitions(app PRIVATE

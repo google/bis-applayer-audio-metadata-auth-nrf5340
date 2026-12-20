@@ -198,6 +198,96 @@ ZTEST(asst_gate_tests, test_dual_bud_past_completion_and_immediate_tamper_deauth
 	zassert_equal(g_gs.last_mod_bis[1], 0u);
 }
 
+/*
+ * The version 2 coverage credit: at 0 the buds are muted (BIS_Sync 0) from
+ * the workqueue, verified payloads don't bring them back while it stays 0,
+ * and once it has risen they do.
+ */
+ZTEST(asst_gate_tests, test_credit_out_mutes_and_holds_until_credit_returns)
+{
+	if (!IS_ENABLED(CONFIG_ABISA_ASST_GATE)) {
+		ztest_test_skip();
+	}
+
+	zassert_equal(asst_gate_buds_pair("AA:BB:CC:DD:EE:10 random"), 0);
+	struct bt_conn *c0 = &g_gs.conns[0];
+
+	fake_fire_connected(c0, 0);
+	fake_fire_security(c0, BT_SECURITY_L2, BT_SECURITY_ERR_SUCCESS);
+	g_gs.bass_cb->discover(c0, 0, 1);
+
+	/* A version 2 stream: the credit comes with every payload. */
+	asst_gate_source(true);
+	asst_gate_credit(10);
+	asst_gate_payload(true, false);
+	asst_gate_credit(10);
+	asst_gate_payload(true, false);
+	k_msleep(30);
+	zassert_equal(g_gs.add_src_calls, 1);
+	g_gs.bass_cb->add_src(c0, 0);
+
+	struct bt_bap_scan_delegator_recv_state st0 = {
+		.src_id = 1u,
+		.broadcast_id = 0x123456u,
+		.pa_sync_state = BT_BAP_PA_STATE_SYNCED,
+		.num_subgroups = 1u,
+		.subgroups = {{.bis_sync = 0x01u}},
+	};
+
+	g_gs.bass_cb->recv_state(c0, 0, &st0);
+	zassert_false(asst_gate_deauthenticated());
+
+	/* The credit going down is no reason to mute: only 0 is. */
+	g_gs.mod_src_calls = 0;
+	for (uint8_t credit = 9; credit >= 1; credit--) {
+		asst_gate_credit(credit);
+	}
+	k_msleep(30);
+	zassert_false(asst_gate_deauthenticated());
+	zassert_equal(g_gs.mod_src_calls, 0);
+
+	/* 0: deauthenticated at once, the write queued (not sent under gate_lock). */
+	g_gs.last_mod_bis[0] = 0xffu;
+	k_sched_lock();
+	asst_gate_credit(0);
+	int mod_inline = g_gs.mod_src_calls;
+
+	k_sched_unlock();
+	zassert_equal(mod_inline, 0, "Modify Source sent inline while holding gate_lock");
+	zassert_true(asst_gate_deauthenticated());
+	k_msleep(30);
+	zassert_equal(g_gs.mod_src_calls, 1);
+	zassert_equal(g_gs.last_mod_bis[0], 0u);
+	/* The bud completes the write and reports BIS sync off. */
+	g_gs.bass_cb->mod_src(c0, 0);
+	st0.subgroups[0].bis_sync = 0u;
+	g_gs.bass_cb->recv_state(c0, 0, &st0);
+
+	/* Verified payloads while the credit is still 0 don't re-authenticate. */
+	for (int i = 0; i < 6; i++) {
+		asst_gate_credit(0);
+		asst_gate_payload(true, false);
+	}
+	k_msleep(30);
+	zassert_true(asst_gate_deauthenticated());
+	zassert_equal(g_gs.mod_src_calls, 1);
+
+	/* The credit is back: the usual streak of verified payloads re-authenticates. */
+	for (int i = 0; i < 6 && asst_gate_deauthenticated(); i++) {
+		asst_gate_credit((uint8_t)(1 + i));
+		asst_gate_payload(true, false);
+	}
+	zassert_false(asst_gate_deauthenticated());
+	k_msleep(30);
+	zassert_equal(g_gs.mod_src_calls, 2);
+	zassert_equal(g_gs.last_mod_bis[0], 1u);
+
+	/* A tamper alert still mutes at once, whatever the credit. */
+	asst_gate_credit(10);
+	asst_gate_alert();
+	zassert_true(asst_gate_deauthenticated());
+}
+
 ZTEST(asst_gate_tests, test_failed_past_is_retried)
 {
 	if (!IS_ENABLED(CONFIG_ABISA_ASST_GATE)) {

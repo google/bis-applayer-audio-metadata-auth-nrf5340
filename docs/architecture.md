@@ -39,8 +39,9 @@ Bluetooth APIs; `sim/` binds the same code to a host simulator.
 
 ## Design rule: hash the encoded SDUs
 
-Each ABISA hash covers 5 encoded LC3 SDUs of 1 BIS, exactly as transmitted
-([protocol.md](protocol.md#21-5-frame-window-hash-aes-128-cmac)). 3 consequences shape every role:
+Each ABISA hash covers consecutive encoded LC3 SDUs of 1 BIS, exactly as transmitted: 10 frames
+(`100ms`, salted SHA-256) in version 2, or 5 frames (`50ms`, AES-128-CMAC) in version 1
+([protocol.md](protocol.md#2-cryptographic-primitives)). 3 consequences shape every role:
 
 - **Tap after the encoder and before any decoder.** LC3 is lossy, so decoded PCM never matches the
   encoder's input and can't be hashed.
@@ -49,8 +50,8 @@ Each ABISA hash covers 5 encoded LC3 SDUs of 1 BIS, exactly as transmitted
   Transparent coding format (`0x03`), the Host handles every encoded SDU. Zephyr's BAP presets and
   ISO channels default to both.
 
-- **Keep crypto off the audio path.** AES-128-CMAC and Ed25519 never run in the thread that feeds
-  the Controller, or in Bluetooth RX callbacks.
+- **Keep crypto off the audio path.** SHA-256, AES-128-CMAC, and Ed25519 never run in the thread
+  that feeds the Controller, or in Bluetooth RX callbacks.
 
 ## Broadcaster
 
@@ -99,7 +100,7 @@ flowchart TD
     RING[("Ring of encoded SDUs:<br/>64 frames")]:::added
     FLASH[("Flash: timestamp<br/>and counter limits")]:::added
     subgraph WRT["App core: PA writer (prio 5, crypto)"]
-        HASH["AES-128-CMAC<br/>per 5-frame window"]:::added
+        HASH["Salted SHA-256 (v2) /<br/>AES-CMAC (v1) window hash"]:::added
         SIGN["Build payload,<br/>sign with Ed25519"]:::added
         PAD["PA data: BASE + ABISA AD,<br/>rewritten per payload"]:::changed
         HASH ==> SIGN ==> PAD
@@ -127,10 +128,10 @@ flowchart TD
 | Change | Where | Why |
 | :--- | :--- | :--- |
 | Copy each sent SDU into a 64-frame ring (after `bt_bap_stream_send()`) | `logic/src/abisa_tx.c` | LC3 is sent first with 0 hashing delay; hashing lags asynchronously |
-| Run all crypto in a PA writer thread | `apps/broadcaster/src/pa_writer.c` | AES-128-CMAC and Ed25519 never block the TX thread |
+| Run all crypto in a PA writer thread | `apps/broadcaster/src/pa_writer.c` | SHA-256, AES-128-CMAC, and Ed25519 never block the TX thread |
 | Rewrite PA data once per payload | `apps/broadcaster/src/pa_writer.c` | PA data is now the BASE followed by the ABISA AD |
-| Count SDU completions | `logic/src/abisa_tx.c` | The `Lag` field counts frames sent after the newest hashed frame (usually 0 / `0x8000`; planned to be dropped in the next version — see [protocol.md](protocol.md#1-ad-structure-layout)) |
-| Drop the partial payload at an audio gap | `logic/src/abisa_tx.c` | A 5-frame window never spans a pause |
+| Count SDU completions | `logic/src/abisa_tx.c` | The `Lag` field counts frames sent after the newest hashed frame (usually 0 / `0x8000`; candidate to drop in a later version — see [protocol.md](protocol.md#1-ad-structure-layout)) |
+| Drop the partial payload at an audio gap | `logic/src/abisa_tx.c` | A window never spans a pause |
 | Save timestamp and counter limits to flash | `apps/broadcaster/src/resume.c` | Assistants treat a payload with an older timestamp as a replay |
 | Provision an Ed25519 signing key | `apps/common/src/abisa_common.c` | Key management is out of scope; default builds use a public test key |
 
@@ -147,7 +148,7 @@ internal helper); `;` separates independent callbacks, threads, or stages.
 | **PCM source, LC3 encoder (`liblc3`)** | `apps/broadcaster/src/audio_tx.c`, `logic/src/abisa_signal.c` | `audio_tx_encode()` → `abisa_signal_frame()`, `lc3_encode()` |
 | **`bt_bap_stream_send()` (`TX thread`)** | `apps/broadcaster/src/audio_tx.c`, `logic/src/abisa_tx.c` | `tx_thread()` → `abisa_tx_start()`, `abisa_tx_on_sent()`, `abisa_tx_tick()` → `produce_one()` → `audio_tx_send()` → `bt_bap_stream_send()` |
 | **Ring of encoded SDUs (64 frames)** | `logic/src/abisa_tx.c` | push: `record()` (TX thread); pop: `abisa_tx_process()` (PA writer) |
-| **AES-128-CMAC per 5-frame window** | `apps/broadcaster/src/pa_writer.c`, `logic/src/abisa_tx.c`, `core/src/abisa_builder.c`, `core/crypto/abisa_crypto_psa.c` | `writer_thread()` → `abisa_tx_process()` → `abisa_builder_push()` → `psa_cmac4()` |
+| **Window hash (v2 SHA-256 / v1 CMAC)** | `apps/broadcaster/src/pa_writer.c`, `logic/src/abisa_tx.c`, `core/src/abisa_builder.c`, `core/crypto/abisa_crypto_psa.c` | `writer_thread()` → `abisa_tx_process()` → `abisa_builder_push()` → `psa_sha256_8()` / `psa_cmac4()` |
 | **Build payload, sign with Ed25519** | `logic/src/abisa_tx.c`, `core/src/abisa_builder.c`, `core/src/abisa_wire.c`, `core/src/abisa_crypto.c`, `core/crypto/abisa_crypto_psa.c` | `abisa_tx_process()` → `abisa_builder_take()`, `abisa_wire_encode()`, `abisa_sign_ad()` → `psa_ed25519_sign()` |
 | **PA data: BASE + ABISA AD** | `apps/broadcaster/src/pa_writer.c` | init: `pa_writer_set_base()`; update: `pa_writer_write()` → `bt_le_per_adv_set_data()` |
 | **Flash: timestamp and counter limits** | `apps/broadcaster/src/resume.c` | boot: `tx_resume_load()`; start: `tx_resume_start()`; save: `resume_save()` |
@@ -237,6 +238,10 @@ Not measured:
 
 - **Other setups.** No long run covers another Controller or another PA interval.
 
+For measured TX `Configured ↔ Streaming`, PA-synced RX BIG resume (`40–1,000ms` PA), delegated BASS
+`Modify Source` (`51.25ms` ACL), and cold-acquisition latencies on nRF5340 DKs, see
+[state_transition_timing.md](state_transition_timing.md).
+
 ### Radio and CPU scheduling: PA vs. BIS and LC3
 
 No single lock separates PA slots, PA updates, and LC3 codec work; 3 layers isolate them, and when
@@ -297,9 +302,9 @@ flowchart TD
         SDUQ[("SDU queue:<br/>32 SDUs")]:::added
     end
     subgraph VT["App core: Verifier (prio 5, crypto)"]
-        VER["ABISA verifier<br/>CMAC, Ed25519, placement"]:::added
+        VER["ABISA verifier<br/>SHA-256/CMAC, Ed25519,<br/>placement, credit"]:::added
         GATE["Gate policy"]:::added
-        VER ==>|"alerts,<br/>verified payloads"| GATE
+        VER ==>|"alerts, credit,<br/>verified payloads"| GATE
     end
     BASSC["App core: BASS client<br/>Add Source, Modify Source, PAST"]:::changed
     EB(["Earbud: BASS server"]):::std
@@ -326,8 +331,8 @@ flowchart TD
 | Sync to the BIG and receive every SDU | `apps/assistant/src/sync.c` | The verifier needs each encoded SDU with its sequence number, timestamp, and status |
 | Forward every PA report | `apps/assistant/src/sync.c` | Each report carries the newest ABISA AD |
 | Copy SDUs and PA reports into 2 queues | `apps/assistant/src/asst_pipe.c` | Bluetooth RX callbacks never wait for crypto |
-| Run the verifier in its own thread | `apps/assistant/src/asst_pipe.c` | 1 thread owns AES-128-CMAC, Ed25519, and the 512-slot history |
-| Drive BASS from verifier verdicts | `logic/src/abisa_gate.c` | A tamper alert turns BIS sync off; 3 verified payloads turn it back on |
+| Run the verifier in its own thread | `apps/assistant/src/asst_pipe.c` | 1 thread owns SHA-256, AES-128-CMAC, Ed25519, raw frames, and the 512-slot history |
+| Drive BASS from verifier verdicts | `logic/src/abisa_gate.c` | A tamper alert or v2 credit depletion turns BIS sync off; 3 verified payloads (credit > 0) turn it back on |
 | Use a 51.25ms ACL connection interval | `apps/assistant/src/gate.c` | It drifts against the 10ms ISO interval, so collisions with the BIG never last |
 | Provision trusted public keys | `apps/common/src/abisa_common.c` | Key management is out of scope; default builds trust a public test key |
 
@@ -340,8 +345,8 @@ The verifier's rules are in [verifier.md](verifier.md).
 | **PA sync** (Host → Network core) | `apps/assistant/src/sync.c` | sync: `scan_recv()` → `pa_create_work_fn()` → `bt_le_per_adv_sync_create()`; RX: `pa_recv()` |
 | **BIG sync** (Host → Network core) | `apps/assistant/src/sync.c` | sync: `big_work_fn()` → `bt_iso_big_sync()`; RX: `iso_recv()` |
 | **PA report queue (4) & SDU queue (32)** | `apps/assistant/src/asst_pipe.c` | push: `asst_pipe_pa()`, `asst_pipe_sdu()` (BT RX); pop: `asst_thread()` (verifier) |
-| **ABISA verifier (CMAC, Ed25519, placement)** | `core/src/abisa_verifier.c`, `core/src/abisa_track.c`, `core/src/abisa_wire.c`, `core/src/abisa_crypto.c`, `core/crypto/abisa_crypto_psa.c` | SDU: `abisa_rx_sdu()` → `psa_cmac4()`, `abisa_track_frames()`; PA: `abisa_rx_pa()` → `abisa_wire_find()`, `abisa_wire_parse()`, `abisa_verify_ad()` → `psa_ed25519_verify()`, `abisa_track_new()` |
-| **Gate policy** | `logic/src/abisa_gate.c` | inputs: `abisa_gate_source()`, `abisa_gate_payload()`, `abisa_gate_alert()`, `abisa_gate_tick()` |
+| **ABISA verifier (SHA-256/CMAC, Ed25519, placement, credit)** | `core/src/abisa_verifier.c`, `core/src/abisa_track.c`, `core/src/abisa_track2.c`, `core/src/abisa_wire.c`, `core/src/abisa_crypto.c`, `core/crypto/abisa_crypto_psa.c` | SDU: `abisa_rx_sdu()` → `psa_cmac4()`, `abisa_track_frames()` / `abisa_track2_frames()`; PA: `abisa_rx_pa()` → `abisa_wire_find()`, `abisa_wire_parse()`, `abisa_verify_ad()` → `psa_ed25519_verify()`, `abisa_track_new()` / `abisa_track2_new()` (→ `psa_sha256_8()`) |
+| **Gate policy** | `logic/src/abisa_gate.c` | inputs: `abisa_gate_source()`, `abisa_gate_payload()`, `abisa_gate_alert()`, `abisa_gate_credit()`, `abisa_gate_tick()` |
 | **BASS client (Add/Modify Source, PAST)** | `apps/assistant/src/gate.c` | enqueue: `op_add_src()`, `op_mod_src()`; work: `op_fn()`, `past_fn()` |
 | **Optional LC3 decoder (`-DFILE_SUFFIX=usb`)** | `apps/assistant/src/audio_out.c`, `logic/src/abisa_pcm.c` | push: `asst_audio_sdu()`; decode: `dec_thread()` → `lc3_decode()`; USB: `usb_data_request()` → `abisa_pcm_reader_read()` |
 | **Trusted keys & crypto self-tests** | `apps/assistant/src/asst_pipe.c`, `apps/common/src/abisa_common.c`, `core/crypto/abisa_crypto_psa.c` | `asst_thread()` → `abisa_common_crypto_init()` → `abisa_psa_init()` |
@@ -420,7 +425,7 @@ flowchart TD
     end
     PCM -->|"PCM"| ENC
     ENC -.->|"async copy of each<br/>encoded SDU (no wait)"| HASH2
-    HASH3 ==>|"4-octet hashes"| SIGN
+    HASH3 ==>|"4- or 8-octet hashes"| SIGN
 
     %% Added links (thick ==> and dashed -.->), counted from 0 in source order
     linkStyle 1,2,4,5 stroke:#1E8E3E
@@ -434,13 +439,13 @@ flowchart TD
 | :--- | :--- | :--- |
 | **1. Host codec** | The LC3 encoder moves to the Host, as in this repo | Host CPU time for encoding |
 | **2. SDU tap** | A copy of each encoded SDU returns to the Host | 1 more data path out of the codec |
-| **3. Hash at the encoder** | The window hash moves next to the encoder | Only 4 octets per 5 frames return to the Host |
+| **3. Hash at the encoder** | The window hash moves next to the encoder | Only 4 octets per 5 frames (v1) or 8 octets per 10 frames (v2, given salt) return to the Host |
 
-- **Signing stays on the Host in every option.** The v1 window hash uses an all-zero key (chosen
-  because AES-128, the block cipher under AES-CMAC, is widely available in Bluetooth Controllers;
-  see [SECURITY.md](../SECURITY.md#threat-model-and-limits)), so the codec side holds no secret.
-  Replacing CMAC with a salted truncated SHA hash in the next version is transparent to the
-  underlying Bluetooth transport and architecture.
+- **Signing stays on the Host in every option.** Neither window hash holds a secret key (v1 uses
+  all-zero CMAC; v2 uses SHA-256 salted with public header fields — see
+  [SECURITY.md](../SECURITY.md#threat-model-and-limits)), so the codec side holds no secret.
+  Supporting both CMAC (v1) and salted truncated SHA-256 (v2) is transparent to the underlying
+  Bluetooth transport and architecture.
 
 - **The assistant has the same constraint.** It must receive the BIS SDUs over the HCI data path, or
   tap them before an offloaded decoder.

@@ -115,10 +115,10 @@ Each DK shows up as **3** `JLink CDC UART Port (COMx)` ports (`VCOM0`, `VCOM1`, 
 
 Both boards **start automatically at boot** — no start command needed:
 
-- **Broadcaster (`TX`)** runs crypto self-tests (`AES-128-CMAC`, `Ed25519`), advertises as
-  **`"abisa TX"`** at `+3 dBm`, and streams 16 kHz mono LC3 (`10ms` frames, `40` octets/SDU) in 1
-  BIS. It writes a signed 4-hash payload (`200ms` = `4` windows × `5` frames) into its `100ms` PA
-  train.
+- **Broadcaster (`TX`)** runs crypto self-tests (`AES-128-CMAC`, `SHA-256`, `Ed25519`), advertises
+  as **`"abisa TX"`** at `+3 dBm`, and streams 16 kHz mono LC3 (`10ms` frames, `40` octets/SDU) in
+  1 BIS. By default it sends ABISA v2 payloads (`200ms` = `2` windows × `10` frames, salted SHA-256)
+  into its `100ms` PA train; run `abisa proto 1` to switch live to v1 (`4` × `5` frames, AES-CMAC).
 
 - **Broadcast Assistant (`BA`)** scans for **`"abisa TX"`**, syncs to `PA` and `BIG`, and starts verifying
   every payload against received LC3 frames.
@@ -128,13 +128,14 @@ Both boards **start automatically at boot** — no start command needed:
 On **Broadcaster (`uart:~$`)**:
 
 ```text
-abisa status                        # Broadcast ID, state, TX power, PA interval, counters
+abisa status                        # Broadcast ID, payload version, state, TX power, PA interval
+abisa proto 2                       # Switch live to v2 (SHA-256, 2x100ms) or 1 (CMAC, 4x50ms)
 abisa signal varied                 # Default non-repeating melody
 abisa signal tone 440               # Steady 440 Hz tone (tests repetitive audio)
 abisa signal silence                # Digital silence
 abisa txpower 0                     # Advertising + BIG TX power (-40..+3 dBm, saved in flash)
 abisa txpower default               # Restore +3 dBm default
-abisa pa 100                        # PA interval in ms (10..1000ms, saved in flash)
+abisa pa 100                        # PA interval in ms (10..1000ms, e.g. 50 or 100, saved in flash)
 abisa hash off                      # Pause signing (sends 0xFFFF placeholder AD)
 abisa hash on                       # Resume signing
 abisa radio off                     # Silence Bluetooth across reboots (abisa radio on restores)
@@ -164,21 +165,21 @@ every `200ms` (default builds assign a random Broadcast ID — shown as `3c7a1f`
 1310 A SYNC pa=synced bid=3c7a1f interval_ms=100
 1490 A SYNC big=synced bis=1 mask=1 after_pa_ms=180
 1710 A INF kind=locked v=0
-1710 A PAY c=42 ts=10 lag=8000 s0=16777216 d=0 res=OOOO ok=4 tam=0 cv=0
+1710 A PAY c=42 ts=10 lag=8000 s0=16777216 d=0 res=OO ok=2 tam=0 cv=0 v=2 cr=10
 1710 A INF kind=first_ok v=400 big_ms=220
-1910 A PAY c=43 ts=10 lag=8000 s0=16777236 d=0 res=OOOO ok=8 tam=0 cv=0
-2110 A PAY c=44 ts=10 lag=8000 s0=16777256 d=0 res=OOOO ok=12 tam=0 cv=0
+1910 A PAY c=43 ts=10 lag=8000 s0=16777236 d=0 res=OO ok=4 tam=0 cv=0 v=2 cr=10
+2110 A PAY c=44 ts=10 lag=8000 s0=16777256 d=0 res=OO ok=6 tam=0 cv=0 v=2 cr=10
 ```
 
 ### Reading `A PAY`
 
-- **`c=42`:** Payload counter (matches `c=42` on TX `T PAY`).
+- **`c=42`:** Payload counter (8-bit on air in v2, 16-bit in v1; matches `c=42` on TX `T PAY`).
 
 - **`s0=16777216 d=0`:** Assistant frame slot for window 0 (internal slot index starting at `2^24`) and alignment shift `d` (`0` = no controller slip).
 
-- **`res=OOOO`:** 1 letter per 5-frame (`50ms`) window (`4` windows = `200ms`):
+- **`res=OO`** (or **`res=OOOO`** in v1): 1 letter per window (`2` × `100ms` 10-frame windows in v2; `4` × `50ms` 5-frame windows in v1 — `200ms` either way):
 
-  - **`O` (`ok`):** All 5 LC3 frames matched the Ed25519-signed `PA` hash.
+  - **`O` (`ok`):** All LC3 frames in the window matched the Ed25519-signed `PA` hash.
 
   - **`X` (`tamper`):** Audio hash mismatch detected (also logs `A ALR`). Payload-level alerts
     (`replay`, `frozen_pa`, `signature`, `broadcast_id`, `malformed`) log `A ALR` with no `A PAY`
@@ -187,10 +188,13 @@ every `200ms` (default builds assign a random Broadcast ID — shown as `3c7a1f`
   - **`L` / `S` / `G` / `N` / `A` / `U` / `P` / `B` (`can't verify`):** Covers radio loss (`L`),
     slip (`S`), gap (`G`), and no frames (`N`). Also covers ambiguous repetitive audio (`A`),
     unresolved at deadline (`U`), unplaced (`P`), and BIS not synced (`B`). These count under `cv=`
-    and never trigger a tamper alert.
+    and never trigger a tamper alert (in v2, unverified windows subtract from coverage credit `cr=`).
 
-- **`ok=12 tam=0 cv=0`:** Cumulative verified, tampered, and can't-verify window counts since boot
+- **`ok=6 tam=0 cv=0`:** Cumulative verified, tampered, and can't-verify window counts since boot
   or `abisa reset`.
+
+- **`v=2 cr=10`** *(v2 only)*: Payload version and coverage credit (`0..10` × `100ms`; at `0` the
+  gate mutes with `why=credit` until verified audio resumes).
 
 ### LED Indicators (`LED1`–`LED5`)
 
@@ -199,7 +203,7 @@ Each DK has 5 green LEDs (`LED1`–`LED4` user grid, plus `LED5` near the J-Link
 | Silkscreen | Broadcaster (`TX`) | Broadcast Assistant (`BA`) |
 | :--- | :--- | :--- |
 | **`LED1`** | **Solid ON** while streaming (`BIG` up, not suspended); **OFF** when stopped, suspended, or `abisa radio off`. | **Solid ON** while `PA` + `BIG` synced; **OFF** while scanning or syncing. |
-| **`LED2`** | **Pulses (`30ms`)** on each `PA` write (every `200ms`). | **Pulses (`60ms`)** on each fully verified payload (`res=OOOO`, every `200ms`). |
+| **`LED2`** | **Pulses (`30ms`)** on each `PA` write (every `200ms`). | **Pulses (`60ms`)** on each fully verified payload (`res=OO` in v2 / `res=OOOO` in v1, every `200ms`). |
 | **`LED3`** | **Solid ON** when signing is **off** (`abisa hash off`, pending flash save, or failed self-test); **OFF** when signing. | **Solid ON** while streaming if `> 1 s` passed with no fully verified payload; **OFF** while verifying cleanly. |
 | **`LED4`** | **Solid ON** while any fault (`abisa fault ...`, including `suspend`) is armed or active; **OFF** when clean. | **Solid ON for `3000ms`** on any tamper alert (`A ALR`), then **blinks (`250ms` on/off)** while the earbud gate stays deauthenticated; **OFF** when authenticated. |
 | **`LED5`** | **Power / J-Link OB status** (debugger MCU): solid when powered; flickers during flash/serial/RTT. | Same — **Power / J-Link OB status**. |
@@ -214,12 +218,12 @@ alter armed
 ```
 
 TX flips 1 byte of 1 LC3 frame *after* hashing it. Within `< 600ms`, **Assistant** flags that exact
-window (`X`), emits `A ALR kind=altered`, and returns to `res=OOOO` on the next payload:
+window (`X`), emits `A ALR kind=altered`, and returns to `res=OO` on the next payload:
 
 ```text
-25710 A ALR kind=altered c=162 w=0 n=1
-25710 A PAY c=162 ts=34 lag=8000 s0=16779616 d=0 res=XOOO ok=647 tam=1 cv=0
-25910 A PAY c=163 ts=34 lag=8000 s0=16779636 d=0 res=OOOO ok=651 tam=1 cv=0
+25710 A ALR kind=altered c=162 w=0 n=1 v=2
+25710 A PAY c=162 ts=34 lag=8000 s0=16779616 d=0 res=XO ok=323 tam=1 cv=0 v=2 cr=10
+25910 A PAY c=163 ts=34 lag=8000 s0=16779636 d=0 res=OO ok=325 tam=1 cv=0 v=2 cr=10
 ```
 
 ---
@@ -228,10 +232,11 @@ window (`X`), emits `A ALR kind=altered`, and returns to `res=OOOO` on the next 
 
 ### Broadcaster (Always Printed on `T PAY`)
 
-Every `200ms`, TX prints `h=` with its 4-byte (`8-hex-char`) window hashes:
+Every `200ms`, TX prints `h=` with its window hashes (2 × 8-byte / 16-hex-char salted SHA-256 hashes
+in v2, or 4 × 4-byte / 8-hex-char CMAC hashes in v1):
 
 ```text
-14185 T PAY c=42 ts=10 lag=8000 f=840 h=a1b2c3d4,e5f60718,99aabbcc,11223344 bid=3c7a1f
+14185 T PAY c=42 ts=10 lag=8000 f=840 h=0115e03a70d85317,bb4929f3eed7855f bid=3c7a1f v=2
 ```
 
 *(Run `abisa log frames on` on TX to also log per-frame SDU CRC-32s on `T FRM`.)*
@@ -249,15 +254,15 @@ hash log on
 Each finalized payload now prints `A PAYH` right below `A PAY`:
 
 ```text
-14310 A PAY c=42 ts=10 lag=8000 s0=840 d=0 res=OOOO ok=168 tam=0 cv=0
-14310 A PAYH c=42 pa=a1b2c3d4,e5f60718,99aabbcc,11223344 rx=a1b2c3d4,e5f60718,99aabbcc,11223344
+14310 A PAY c=42 ts=10 lag=8000 s0=16777216 d=0 res=OO ok=84 tam=0 cv=0 v=2 cr=10
+14310 A PAYH c=42 pa=0115e03a70d85317,bb4929f3eed7855f rx=0115e03a70d85317,bb4929f3eed7855f
 ```
 
-- Clean payload (`res=OOOO`): `pa=` matches TX `T PAY h=` for the same `c=`, and `rx=` matches `pa=`.
+- Clean payload (`res=OO` / `res=OOOO`): `pa=` matches TX `T PAY h=` for the same `(ts, c)`, and `rx=` matches `pa=`.
 
-- Tampered frame (`abisa fault alter` → `res=OXOO`): `rx=` diverges from `pa=` in the altered window.
+- Tampered frame (`abisa fault alter` → `res=XO` / `res=OXOO`): `rx=` diverges from `pa=` in the altered window.
 
-- Missing frame (`res=OOLO`): `rx=` prints `--------` for that window.
+- Missing frame (`res=OL` / `res=OOLO`): `rx=` prints 16 dashes (`----------------` in v2, or `--------` in v1) for that window.
 
 - Turn off anytime with `abisa log hashes off`.
 

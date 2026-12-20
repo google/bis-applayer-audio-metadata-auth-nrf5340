@@ -14,7 +14,7 @@
  * limitations under the License.
  *
  * Firmware crypto backend for the ABISA core: PSA Crypto on the nRF5340,
- * with AES-CMAC and Ed25519 on the CryptoCell-312 (nrf_security).
+ * with AES-CMAC, SHA-256 and Ed25519 on the CryptoCell-312 (nrf_security).
  *
  * The PSA core isn't assumed to be thread-safe: call all of one backend's
  * operations from a single thread.
@@ -30,6 +30,12 @@ extern "C" {
 #endif
 
 #define ABISA_PSA_PUB_CACHE 4
+/*
+ * Octets a version 2 window hash gathers for one SHA-256 call: the 10-octet
+ * salt and 10 SDUs of up to 43 octets (LC3 16_2_1 has 40, so 410 in all).
+ * Longer input is hashed part by part.
+ */
+#define ABISA_PSA_HASH_IN   440u
 
 struct abisa_psa {
 	uint32_t cmac_key;  /* psa_key_id_t */
@@ -43,6 +49,7 @@ struct abisa_psa {
 	} pub_cache[ABISA_PSA_PUB_CACHE];
 	uint32_t uses;
 	int32_t last_status; /* psa_status_t of the last failed operation, for diagnostics */
+	uint8_t hash_in[ABISA_PSA_HASH_IN]; /* the input of the SHA-256 call under way */
 };
 
 /*

@@ -1,8 +1,14 @@
 # Verifier design notes
 
-How the assistant verifier core (`core/src/abisa_verifier.c`, `core/src/abisa_track.c`) separates
-**tampering** from **can't verify**, tested by `tests/test_verifier.c`, `tests/test_adversarial.c`,
-and `sim/` (`tests/sim.cmake`). Add a test for any rule change.
+How the assistant verifier core (`core/src/abisa_verifier.c`, `core/src/abisa_track.c`,
+`core/src/abisa_track2.c`) separates **tampering** from **can't verify**, tested by
+`tests/test_verifier.c`, `tests/test_verifier2.c`, `tests/test_adversarial.c`, and `sim/`
+(`tests/sim.cmake`). Add a test for any rule change.
+
+Payload intake up to the signature and Broadcast ID checks is shared. From there the 2 payload
+versions ([protocol.md](protocol.md)) run separate trackers: [Placement](#placement) through
+[Known limits](#known-limits) describe version 1 (`abisa_track.c`), and
+[Version 2](#version-2-abisa_track2c) describes version 2 with its coverage credit.
 
 ## Principle
 
@@ -46,18 +52,21 @@ Everything else is **can't verify** with a reason. Benign events are:
 ## Payload intake (`abisa_rx_pa`)
 
 1. **Parse.** Find, then parse. Rejected ADs suppress immediate duplicate alerts for the same
-   repeated payload and rejection class; placeholder, missing ABISA AD, or `Version != 1` mark a
-   segment break with no alert (placeholders match `82 + 4k` octets, `1 ≤ k ≤ 43`).
+   repeated payload and rejection class; placeholder, missing ABISA AD, or a `Version` it doesn't
+   take (neither 1 nor 2, or 1 of the 2 left out by `abisa_verifier_cfg.versions`) mark a segment
+   break with no alert (placeholders match `82 + 4k` octets, `1 ≤ k ≤ 43`).
 
 2. **Repeat.** A byte-identical copy of the newest payload only feeds the frozen-PA check.
 
 3. **Signature, then Broadcast ID.** Signature checks run 1st (an unsigned `Broadcast_ID` proves
    nothing), then `B` vs BASE.
 
-4. **Replay memory.** Tracks up to 4 Broadcast IDs (forgotten after 12 h idle) and the last 32
-   signatures. The newest accepted payload is a repeat, never a replay. A superseded signature or
-   older timestamp is a **replay**; an unseen signature with a non-advancing counter at `ts >= last`
-   is a broadcaster restart (`counter_back`, new segment).
+4. **Replay memory.** Tracks up to 4 Broadcast IDs per version (forgotten after 12 h idle).
+   Version 1 keeps the last 32 signatures: the newest accepted payload is a repeat, never a replay;
+   a superseded signature or older timestamp is a **replay**; an unseen signature with a
+   non-advancing counter at `ts >= last` is a broadcaster restart (`counter_back`, new segment).
+   Version 2 keeps the newest accepted (`Timestamp`, `Counter`) per signing key and follows the
+   table in [protocol.md](protocol.md#51-replay-check).
 
 5. **Frozen PA.** Alerts if repeats continue past `1 payload period + 2 PA intervals + 200ms`
    (about `600ms`) from the newest covered frame. Uses a distinctive placement unless it sits > `2 PA
@@ -195,3 +204,146 @@ hashes identically to the reference slot.
   windows.
 
 - **Memory:** `struct abisa_verifier` uses about 52 KB on Cortex-M33 (mostly trellis scratch).
+
+## Version 2 (`abisa_track2.c`)
+
+A version 2 hash covers 10 frames of 1 BIS and is salted with its payload's `Timestamp` and
+`Counter`, the BIS, and the window index
+([protocol.md](protocol.md#22-10-frame-window-hash-salted-sha-256)). 3 things follow:
+
+- **No hash before its payload.** The verifier keeps the raw frames (128 slots, SDUs of up to 80
+  octets) and hashes each window where it may sit once its payload arrives (results are remembered
+  per payload, so no place is hashed twice).
+
+- **A match is proof.** A hash that matches says which 10 frames the window holds, whatever else
+  is uncertain. There is no "distinctive match" rule and no trellis.
+
+- **Equal hashes say nothing about equal audio.** Silence and tones are recognized by comparing
+  the raw frames.
+
+### Intake
+
+After the shared checks, the replay table decides: a replay alerts (`replay`), a duplicate air
+copy only feeds the frozen-PA check, and a new payload waits for its frames. The 8-bit `Counter`
+is extended to a running payload number; a lead of more than 1 logs `counter_jump`. When the stream
+changes version (the broadcaster's `abisa proto`), the verifier logs `A INF kind=version`, breaks
+the segment, and starts the other tracker.
+
+A payload is judged once the frames it may cover have arrived, and at the latest `600ms` after it
+came.
+
+### Unanchored: after a join, a break, or a long outage
+
+- **Where it looks:** Every place the payload's arrival time allows: the lag window when `Lag` is
+  present, else (or when that window's frames arrived and nothing matched: `lag_mismatch`) the wide
+  window of 6 PA intervals.
+
+- **Silence-safe pruning:** A place is dropped only on a **definite mismatch**: 10 received frames
+  whose hash differs. Lost frames never drop a place.
+
+- **Whole payloads:** The `N` windows are placed as a chain. After a window that passed over lost
+  slots, the next window is tried at each place it may then start.
+
+- **Several fits:** The fit with the most matching hashes wins, then the one that continues the
+  previous payload, then the one nearest to where the arrival time puts it.
+
+- **Anchoring:** A payload that fits in exactly 1 place anchors the sequence (`locked`). One that
+  fits in several (silence, a tone) is verified but leaves the alignment open (`ambiguous`), until
+  a window is found that can sit nowhere else.
+
+- **Fits nowhere, every frame received:** `stale` the 1st time (a payload from before the join),
+  `UNPLACEABLE` (tamper) the 2nd time in a row.
+
+### Anchored: Counter-locked slots
+
+Window `g` (running payload number × `N` + window index) starts 10 frames after window `g − 1`
+ends, so each payload has its 20-frame slot (`N = 2`).
+
+- **What may move a window:** Only events that leave a trace on the receiver: an event without a
+  frame (a late slip), or a pause, after which the broadcaster drops the payload it was building
+  and starts a new one with the next frame. A lost slot may have been a frame or such an event, so
+  every reading is tried (up to 16 readings and 24 places per window).
+
+- **Verified:** The window's hash matches at 1 of its places on every BIS: `O`.
+
+- **Altered:** Every place left for the window is a definite mismatch, and it is found nowhere
+  else: `ALTERED` (tamper), raised at once.
+
+- **Found elsewhere:** When a window mismatches where the anchor puts it, the payload is looked for
+  around its place. Found with fewer frames in between than the windows in between hold: frames
+  were taken out (`MISSING_FRAMES`). Found with more: frames were put in (`EXTRA_FRAMES`), unless a
+  pause (with its dropped partial payload) or hashing switched off (missing PA reports) explains
+  them (`gap`).
+
+- **Elsewhere, exactly:** A window counts as moved only if no other place in range could hold the
+  same frames. An unseen (lost) slot may stand for 1 of the window's frames only where the audio
+  is seen to repeat within 16 slots, so a loss next to a window doesn't make it "possibly
+  elsewhere", and repeating audio doesn't produce false `MISSING_FRAMES` or `EXTRA_FRAMES`.
+
+- **Lost anchor:** After 3 payloads in a row that mismatch where the anchor puts them and aren't
+  found elsewhere, the anchor is dropped (`unlocked`) and placement starts over.
+
+Result letters: `O` verified, `X` tamper, `L` a frame of the window was lost or its place is
+uncertain, `G` the window straddles a pause, `N` no frames, `P` unplaced.
+
+### Coverage credit
+
+The credit bounds how long audio may play without a verified hash
+([protocol.md](protocol.md#52-coverage-credit)). The verifier accounts for every slot once, in the
+order it plays, `10N + 2 PA intervals + 18` slots after it arrived (`580ms` at `N = 2` and a
+`100ms` PA interval): by then the payload that covers it has come and been judged, if it ever
+will be.
+
+- A frame of a window verified on every BIS: every 10 of them add 1 to the credit (up to 10).
+
+- A frame, or a lost slot (it may have been a frame, and is concealed and played), that no
+  verified hash covers: every 10 of them take 1 away.
+
+- An event without a frame (the empty SDUs of a pause): nothing.
+
+- A hash that verifies a frame already charged takes the charge back.
+
+The credit starts at 10 at the join when the verifier takes version 2 only, and at the stream's
+first version 2 payload when it takes both; it stops when the stream turns to version 1. Each
+decrease, and the rise from 0 to 1, logs `A INF kind=credit v=<credit>`. At 0 the gate
+deauthenticates (`A GATE act=deauth bud=- why=credit`) and holds until the credit is above 0 and
+the gate's re-authentication rule is met ([assistant.md](assistant.md#bass-earbud-gate)).
+
+Timing (simulator, `sim/sim_main.c` scenario `credit`): a blackout of `0.4 s` only dips the
+credit; one of `0.6 s` or more can run it out, since the 2 windows before it lose their payload
+too; the deauthentication comes `1.0–1.6 s` after the outage starts and the re-authentication
+`0.3–1.0 s` after it ends.
+
+### Known limits (version 2)
+
+- **An altered window next to a loss can't be proven altered.** A window with an altered frame and
+  a lost slot, or one whose payload was lost in every PA copy, plays unverified and only costs
+  credit. Sustained alteration still mutes, by credit, within about 1 s.
+
+- **Frames taken out after hashing alert.** The broadcaster's `slip early` faults, and frames a
+  controller drops after the Host handed them over, are frames the hashes cover but the receiver
+  never gets: `MISSING_FRAMES`, where version 1 excuses 1–2 as a slip. A frame removed during a
+  blackout is detected once the receiver hears again.
+
+- **Unanchored removals:** With the alignment open (silence, a tone), single removed frames are not
+  alerted; the windows around them stop verifying and cost credit.
+
+- **Before a pause:** Up to `10N − 1` frames of the partial payload the broadcaster dropped at a
+  pause are never covered and cost credit (19 frames at `N = 2`: up to 2 of the 10).
+
+- **Pauses reported as losses:** The SoftDevice Controller reports the events of a pause as lost,
+  not as empty ([nRF_Zephyr_BIS_pause_behavior.md](nRF_Zephyr_BIS_pause_behavior.md)). They are
+  charged like lost frames, so on nRF hardware a pause of more than about 1 s runs the credit out
+  and mutes until audio resumes (simulator option `--null-lost`).
+
+- **Hashing off:** The placeholder carries no hash, so with version 2 the credit runs out about
+  1 s after `abisa hash off`.
+
+- **Repetitive audio:** In silence, tones, and short loops the verifier may verify slightly more
+  or fewer windows than a ground-truth reference (it can't tell which of 2 identical windows a
+  hash proves).
+
+- **Sizes:** Raw frames are kept for 128 slots (`1.28 s`), which bounds `N` at 6 for 1 BIS; SDUs
+  longer than 80 octets (`ABISA_V2_MAX_SDU`) aren't verified.
+
+- **Memory:** Version 2 adds about 27 KB to `struct abisa_verifier` (raw frames and scratch).

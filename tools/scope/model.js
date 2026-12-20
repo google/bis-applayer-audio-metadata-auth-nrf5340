@@ -20,13 +20,31 @@
  * Maintains synchronized TX/RX event histories, slot-calibrated RX verification
  * blocks (immune to PA/audio beat jitter), merged TX fault overlays, gate state
  * square-wave history, live board LEDs, and rolling stereo audio envelopes.
+ *
+ * Payload versions: every payload block carries its own version (1: 4 windows
+ * of 50ms and 8-digit hashes; 2: 2 windows of 100ms and 16-digit hashes), since
+ * a stream may switch while it runs. Counters are unwrapped per device and per
+ * version (the version 2 Counter is 8 bits on air), the same payload is paired
+ * between the 2 logs by version, Timestamp and Counter, and the version 2
+ * coverage credit is tracked over time next to the gate.
  */
 
-import { parseHashList, parseLogLine, parseStatusProse, unwrapCounter16 } from './parser.js';
+import {
+  decodeEvent,
+  hashHexLen,
+  parseHashList,
+  parseLogLine,
+  parseStatusProse,
+  payloadKey,
+  payloadVersion,
+  protoInfo,
+  unwrapPayloadCounter,
+} from './parser.js';
 
 export const WINDOW_MS = 3200;
 export const HISTORY_MS = 14000;
 export const PAYLOAD_PERIOD_MS = 200;
+// Frames per hash window in version 1; protoInfo(version).framesPerWindow has both.
 export const FRAMES_PER_WINDOW = 5;
 export const MUTED_LEFT_DB = -58;
 export const ACTIVE_RIGHT_DB = -45;
@@ -34,6 +52,21 @@ export const ACTIVE_RIGHT_DB = -45;
 const REPLAY_MERGE_GAP_MS = 320;
 const CLOCK_REANCHOR_THRESHOLD_MS = 550;
 const DURATION_TX_FAULTS = new Set(['alter45', 'freeze', 'suspend']);
+// What a TX fault expects of the assistant (`exp=`), mildest first.
+const EXPECT_RANK = Object.freeze({ ok: 1, cant_verify: 2, alert: 3 });
+
+function worseExpect(a, b) {
+  const ra = EXPECT_RANK[a] || 0;
+  const rb = EXPECT_RANK[b] || 0;
+  if (ra === 0 && rb === 0) {
+    return null;
+  }
+  return ra >= rb ? a : b;
+}
+
+function formatWindowMs(ms) {
+  return Number.isInteger(ms) ? String(ms) : ms.toFixed(1);
+}
 
 class BoardClock {
   constructor() {
@@ -147,21 +180,57 @@ export class ScopeModel {
     return this.rx.sduIntervalMs;
   }
 
-  getFramesPerPayload(resLen = null) {
+  /**
+   * Frames in 1 payload of the assistant's stream: frames per window of the
+   * payload version (the one given, else the stream's) times the windows per BIS.
+   */
+  getFramesPerPayload(resLen = null, version = null) {
+    const info = protoInfo(version !== null ? version : this.rx.version);
     const bis = Math.max(1, this.rx.numBis || 1);
     const n = resLen && resLen > 0 && resLen % bis === 0
       ? resLen / bis
-      : Math.max(1, this.rx.hashesPerBis || this.tx.numHashes || 4);
-    return Math.max(1, Math.round(FRAMES_PER_WINDOW * n));
+      : Math.max(1, this.rx.hashesPerBis || this.tx.numHashes || info.defaultWindows);
+    return Math.max(1, Math.round(info.framesPerWindow * n));
   }
 
-  getPayloadPeriodMs(resLen = null) {
-    return this.getFramesPerPayload(resLen) * this.getSduIntervalMs();
+  getPayloadPeriodMs(resLen = null, version = null) {
+    return this.getFramesPerPayload(resLen, version) * this.getSduIntervalMs();
   }
 
   getTxPayloadPeriodMs() {
-    const n = Math.max(1, this.tx.numHashes || 4);
-    return FRAMES_PER_WINDOW * n * this.getSduIntervalMs();
+    const info = protoInfo(this.tx.version);
+    const n = Math.max(1, this.tx.numHashes || info.defaultWindows);
+    return info.framesPerWindow * n * this.getSduIntervalMs();
+  }
+
+  /**
+   * Version tag of the broadcaster's ('tx') or the assistant's ('rx') stream for
+   * the lane labels, e.g. { version: 2, text: 'v2 · SHA-256 · 2×100ms' }; null
+   * until a line has told the version.
+   */
+  getVersionTag(side) {
+    const isTx = side === 'tx';
+    const version = isTx ? this.tx.version : this.rx.version;
+    if (version !== 1 && version !== 2) {
+      return null;
+    }
+    const info = protoInfo(version);
+    const windows = Math.max(1, (isTx ? this.tx.numHashes : this.rx.hashesPerBis) || info.defaultWindows);
+    const windowMs = info.framesPerWindow * this.getSduIntervalMs();
+    return {
+      version,
+      windows,
+      windowMs,
+      text: `v${version} · ${info.hashName} · ${windows}×${formatWindowMs(windowMs)}ms`,
+    };
+  }
+
+  /**
+   * True while the assistant's stream is version 2 and its coverage credit is
+   * known: only then is there a credit to show.
+   */
+  hasCredit() {
+    return this.rx.version === 2 && this.rx.credit !== null;
   }
 
   resetData() {
@@ -179,16 +248,23 @@ export class ScopeModel {
       paIntervalMs: 100,
       numBis: 1,
       numHashes: 4,
+      numHashesKnown: false, // a status or INF line stated N (windows per BIS)
+      version: null, // payload version being sent: 1 | 2 | null (no line has told yet)
+      ucRef: null, // { uc, ts } of the last in-sequence payload: unwrap reference
+      protoMarks: [], // { t, v }: the version switched while streaming
       signal: 'varied',
       lastCounter: null,
+      lastVersion: null, // version of the payload behind lastCounter / lastHashes
       lastHashes: [],
       lastPayT: -1e9,
       lastPayIsReplay: false,
       lastPayFlt: '',
       activeFault: null, // { kind, startT, lastT, armedOnly }
       activeFreeze: null, // { startT, lastT }
-      paBlocks: [], // { startT, endT, c, hashes, flt, isReplay, isFault }
-      faultSpans: [], // { startT, endT, kind, active }
+      // { startT, endT, c (on air), uc (unwrapped), ts, v, n, numBis, key, hashes,
+      //   flt, isReplay, isFault, paired }
+      paBlocks: [],
+      faultSpans: [], // { startT, endT, kind, active, expect }
       freezeSpans: [], // { startT, endT, active }
       rxAudioSpanStart: null,
     };
@@ -204,6 +280,9 @@ export class ScopeModel {
       sduIntervalMs: 10,
       numBis: 1,
       hashesPerBis: 4,
+      version: null, // payload version of the stream: 1 | 2 | null (no line has told yet)
+      versionMarks: [], // { t, v }: the stream switched version
+      ucRef: null, // { uc, ts } of the last payload: unwrap reference
       lastFramesPerPay: null,
       okTotal: 0,
       tamTotal: 0,
@@ -217,22 +296,33 @@ export class ScopeModel {
       lastCryptoErrT: -1e9,
       lastCryptoErrV: null,
       lastPayC: null,
+      lastPayV: 1,
       lastPayRes: '',
       lastPaHashes: [],
       lastRxHashes: [],
-      pendingPayh: new Map(), // counter -> { pa, rx, t }
+      lastTxHashes: [], // signed hashes of the last payload from the TX log, when paired
+      pendingPayh: new Map(), // "<hash hex digits>:<counter>" -> { pa, rx, t }
       gateState: 'AUTH', // 'AUTH' | 'DEAUTH'
+      gateWhy: '', // while DEAUTH: 'alert' | 'tamper' | 'credit' | '' (not told)
       gateEnabled: true,
-      gateHistory: [], // { t, state, label }
+      gateHistory: [], // { t, state, label, why }
+      creditDeauths: 0, // deauthentications because the coverage credit ran out
+      // Version 2 coverage credit, 0..10: +1 per verified 100ms window, -1 per
+      // 100ms played unverified; at 0 the gate deauthenticates.
+      credit: null, // null: not known, or a version 1 stream
+      creditTrack: [], // { t, v }: each change; v null ends the track (version 1)
+      creditMin: null, // lowest value seen (A STAT crmin when logged)
+      creditOutCount: 0, // times it reached 0 (A STAT crout when logged)
       earbudState: 'no_stream',
-      verifyBlocks: [], // { slotStart, slotEnd, tr, c, res, isAlert, alertKind, paHashes, rxHashes }
+      // { slotStart, slotEnd, tr, c (on air), uc (unwrapped), ts, v, n, numBis, key,
+      //   res, isAlert, alertKind, paHashes, rxHashes, credit, txBlock }
+      verifyBlocks: [],
       // Slot calibration state for RX1
       s0SegmentId: 0,
       s0BaseOff: null,
       s0CConst: null,
       s0HighStreak: 0,
       s0MinHighOff: Infinity,
-      lastUnwrappedC: null,
       lastS0: null,
       consecOkPayloads: 0,
       deauthPendingReauth: false,
@@ -315,7 +405,6 @@ export class ScopeModel {
     this.rx.s0CConst = null;
     this.rx.s0HighStreak = 0;
     this.rx.s0MinHighOff = Infinity;
-    this.rx.lastUnwrappedC = null;
     this.rx.lastS0 = null;
   }
 
@@ -339,7 +428,7 @@ export class ScopeModel {
     if (!ev) {
       const prose = parseStatusProse(raw);
       if (prose) {
-        this._applyStatusProse(prose, hostMs);
+        this._applyStatusProse(prose, hostMs, expectedSide);
       }
       return prose;
     }
@@ -366,7 +455,22 @@ export class ScopeModel {
     return ev;
   }
 
-  _applyStatusProse(prose, hostMs) {
+  _applyStatusProse(prose, hostMs, expectedSide = null) {
+    if (prose.kind === 'proto') {
+      // `payload version <n> ...` of the broadcaster's shell. Its wording may change,
+      // so it only fills in the version while no log line has told it yet.
+      const fromTx = expectedSide === null || expectedSide === 'T';
+      if (fromTx && this.tx.version === null && prose.version !== null) {
+        this.tx.version = prose.version;
+        if (prose.windows) {
+          this.tx.numHashes = prose.windows;
+          this.tx.numHashesKnown = true;
+        } else if (!this.tx.numHashesKnown) {
+          this.tx.numHashes = protoInfo(prose.version).defaultWindows;
+        }
+      }
+      return;
+    }
     if (prose.role === 'TX') {
       if (prose.kind === 'banner') {
         this.tx.name = prose.name || this.tx.name;
@@ -377,6 +481,7 @@ export class ScopeModel {
         }
         if (prose.numHashes) {
           this.tx.numHashes = prose.numHashes;
+          this.tx.numHashesKnown = true;
           this.rx.hashesPerBis = prose.numHashes;
         }
         this.tx.streaming = prose.streamState === 'streaming';
@@ -443,7 +548,7 @@ export class ScopeModel {
     }
   }
 
-  _openOrExtendFaultSpan(kind, t, durationMs = PAYLOAD_PERIOD_MS, markActive = false) {
+  _openOrExtendFaultSpan(kind, t, durationMs = PAYLOAD_PERIOD_MS, markActive = false, expect = null) {
     const norm = normalizeFaultKind(kind);
     const spans = this.tx.faultSpans;
     const last = spans.length > 0 ? spans[spans.length - 1] : null;
@@ -454,6 +559,7 @@ export class ScopeModel {
         last.active = true;
       }
       last.endT = Math.max(last.endT, t);
+      last.expect = worseExpect(last.expect, expect);
       return last;
     }
 
@@ -463,6 +569,9 @@ export class ScopeModel {
       endT: t,
       kind: norm,
       active: markActive,
+      // What the fault expects of the assistant: 'alert' | 'cant_verify' | 'ok' |
+      // null (not told). 'ok' is a version 2 event that still verifies.
+      expect: worseExpect(expect, null),
     };
     spans.push(span);
     return span;
@@ -490,6 +599,73 @@ export class ScopeModel {
     }
   }
 
+  /**
+   * Note the payload version the broadcaster is sending (`windows` = N of that
+   * version, when the line states it). A change while streaming starts a new
+   * counter sequence (the 2 versions count on air with different widths) and
+   * leaves a mark on the PA lane.
+   */
+  _setTxVersion(version, t, windows = null) {
+    const prev = this.tx.version;
+    if (windows) {
+      this.tx.numHashes = windows;
+      this.tx.numHashesKnown = true;
+    }
+    if (prev === version) {
+      return;
+    }
+    this.tx.version = version;
+    if (!windows && (prev !== null || !this.tx.numHashesKnown)) {
+      this.tx.numHashes = protoInfo(version).defaultWindows;
+    }
+    this.tx.ucRef = null;
+    if (prev !== null) {
+      this.tx.protoMarks.push({ t, v: version });
+    }
+  }
+
+  /**
+   * Pair a new broadcaster payload with the assistant's verdict for the same
+   * payload, if that came first. Replayed payloads keep out: the assistant
+   * answers them with an alert, not a verdict.
+   */
+  _pairTxBlock(txBlock) {
+    if (!txBlock.key || txBlock.isReplay) {
+      return;
+    }
+    const blocks = this.rx.verifyBlocks;
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const blk = blocks[i];
+      if (!blk.isAlert && blk.txBlock === null && blk.key === txBlock.key) {
+        blk.txBlock = txBlock;
+        txBlock.paired = true;
+        if (i === blocks.length - 1 && this.rx.lastPayC === blk.c) {
+          this.rx.lastTxHashes = txBlock.hashes;
+        }
+        return;
+      }
+    }
+  }
+
+  /**
+   * Pair a new assistant verdict with the broadcaster's log of the same payload
+   * (same version, Timestamp and on-air Counter).
+   */
+  _pairRxBlock(rxBlock) {
+    if (!rxBlock.key) {
+      return;
+    }
+    const blocks = this.tx.paBlocks;
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const blk = blocks[i];
+      if (!blk.isReplay && blk.key === rxBlock.key) {
+        rxBlock.txBlock = blk;
+        blk.paired = true;
+        return;
+      }
+    }
+  }
+
   _ingestTxEvent(ev, t) {
     const f = ev.fields;
     if (this.tx.rxAudioSpanStart === null) {
@@ -500,14 +676,32 @@ export class ScopeModel {
       this.tx.streaming = true;
       this.tx.suspended = false;
       const c = Number.parseInt(f.c, 10);
+      const ts = Number.parseInt(f.ts, 10);
       const hashes = parseHashList(f.h);
       const flt = f.flt ? normalizeFaultKind(f.flt) : '';
       const isReplay = flt === 'replay' || f.h === '-' || f.f === '-';
+      const version = payloadVersion(f);
       if (f.bid) {
         this.tx.bid = f.bid.toLowerCase();
       }
-      if (this.tx.numBis === 1 && hashes.length > 0 && (hashes.length < 8 || this.tx.numHashes < 8)) {
+      // A replayed payload is an old one, possibly of the other version: it does
+      // not tell which version is being sent now.
+      if (!isReplay) {
+        this._setTxVersion(version, t);
+      }
+      const info = protoInfo(version);
+      if (this.tx.numBis === 1 && hashes.length > 0 &&
+          (hashes.length < info.payLineHashes || this.tx.numHashes < info.payLineHashes)) {
         this.tx.numHashes = hashes.length;
+      }
+
+      // Unwrap the on-air counter next to the last in-sequence payload. A replayed
+      // payload is placed but does not move that reference.
+      const uc = Number.isFinite(c) && version === this.tx.version
+        ? unwrapPayloadCounter(c, ts, this.tx.ucRef, version)
+        : null;
+      if (uc !== null && !isReplay) {
+        this.tx.ucRef = { uc, ts };
       }
 
       const txPeriodMs = this.getTxPayloadPeriodMs();
@@ -525,17 +719,27 @@ export class ScopeModel {
       }
 
       const isPaFault = flt === 'badsig' || flt === 'bcid' || flt === 'malformed';
-      this.tx.paBlocks.push({
+      const txBlock = {
         startT,
         endT,
         c: Number.isFinite(c) ? c : 0,
+        uc,
+        ts: Number.isFinite(ts) ? ts : null,
+        v: version,
+        n: Math.max(1, this.tx.numHashes || info.defaultWindows),
+        numBis: Math.max(1, this.tx.numBis || 1),
+        key: payloadKey(version, ts, c),
         hashes,
         flt,
         isReplay,
         isFault: isPaFault,
-      });
+        paired: false,
+      };
+      this.tx.paBlocks.push(txBlock);
+      this._pairTxBlock(txBlock);
 
       this.tx.lastCounter = Number.isFinite(c) ? c : this.tx.lastCounter;
+      this.tx.lastVersion = version;
       this.tx.lastPayT = t;
       this.tx.lastPayIsReplay = isReplay;
       this.tx.lastPayFlt = flt;
@@ -555,9 +759,31 @@ export class ScopeModel {
       return;
     }
 
+    if (ev.tag === 'PAYH') {
+      // More hashes of the payload just logged (B x N over the limit of a PAY line).
+      const d = decodeEvent(ev);
+      const blocks = this.tx.paBlocks;
+      for (let i = blocks.length - 1; i >= 0 && i >= blocks.length - 3; i -= 1) {
+        const blk = blocks[i];
+        if (blk.c === d.counter && !blk.isReplay && t - blk.endT < 500 &&
+            protoInfo(blk.v).hashHexLen === d.hashHexLen) {
+          while (blk.hashes.length < d.index) {
+            blk.hashes.push('-'.repeat(d.hashHexLen));
+          }
+          for (let k = 0; k < d.hashes.length; k += 1) {
+            blk.hashes[d.index + k] = d.hashes[k];
+          }
+          break;
+        }
+      }
+      return;
+    }
+
     if (ev.tag === 'FLT') {
       const kind = normalizeFaultKind(f.kind);
       const phase = (f.ev || '').toLowerCase();
+      const fault = decodeEvent(ev);
+      const expect = fault.expect ? fault.expect.outcome : null;
       if (kind === 'clear' || phase === 'end') {
         this._closeFaultSpans(kind === 'clear' ? null : kind, t);
         if (kind === 'suspend') {
@@ -573,18 +799,18 @@ export class ScopeModel {
         const txPeriodMs = this.getTxPayloadPeriodMs();
         this.tx.activeFault = { kind, startT: t, lastT: t, armedOnly: false };
         if (kind === 'freeze') {
-          this._openOrExtendFaultSpan('freeze', t, txPeriodMs, true);
+          this._openOrExtendFaultSpan('freeze', t, txPeriodMs, true, expect);
           const fz = { startT: t, endT: t, active: true };
           this.tx.freezeSpans.push(fz);
           this.tx.activeFreeze = fz;
         } else if (kind === 'suspend') {
           this.tx.suspended = true;
-          this._openOrExtendFaultSpan('suspend', t, txPeriodMs, true);
+          this._openOrExtendFaultSpan('suspend', t, txPeriodMs, true, expect);
         } else if (DURATION_TX_FAULTS.has(kind)) {
-          this._openOrExtendFaultSpan(kind, t, txPeriodMs, true);
+          this._openOrExtendFaultSpan(kind, t, txPeriodMs, true, expect);
         } else {
           // Replay and all 1-shot/counted TX faults emit ev=apply without a closing ev=end.
-          this._openOrExtendFaultSpan(kind, t, txPeriodMs, false);
+          this._openOrExtendFaultSpan(kind, t, txPeriodMs, false, expect);
         }
       }
       return;
@@ -615,6 +841,23 @@ export class ScopeModel {
       } else if (kind === 'streaming' || kind === 'start') {
         this.tx.streaming = true;
         this.tx.suspended = false;
+        if (kind === 'start') {
+          // A (re)started broadcaster: a new counter sequence, with its B, N and version.
+          const d = decodeEvent(ev);
+          this.tx.ucRef = null;
+          if (d.numBis) {
+            this.tx.numBis = d.numBis;
+          }
+          if (d.version !== null) {
+            this._setTxVersion(d.version, t, d.windows);
+          }
+        }
+      } else if (kind === 'proto') {
+        // `abisa proto 1|2`: payloads from here on are the new version.
+        const d = decodeEvent(ev);
+        if (d.version !== null) {
+          this._setTxVersion(d.version, t, d.windows);
+        }
       } else if (kind === 'hash_off') {
         this.tx.hashOn = false;
       } else if (kind === 'hash_on' || kind === 'resume_hash_on') {
@@ -628,14 +871,64 @@ export class ScopeModel {
     }
   }
 
-  _setGateState(state, t, label = '') {
+  _setGateState(state, t, label = '', why = '') {
     const prev = this.rx.gateState;
+    const prevWhy = this.rx.gateWhy;
     if (this.rx.gateHistory.length === 0) {
-      this.rx.gateHistory.push({ t: t - WINDOW_MS, state: prev, label: '' });
+      this.rx.gateHistory.push({ t: t - WINDOW_MS, state: prev, label: '', why: prevWhy });
     }
     this.rx.gateState = state;
+    // Why the gate is low: told by the deauthentication, and kept while it stays low.
+    this.rx.gateWhy = state === 'DEAUTH' ? (why || (prev === 'DEAUTH' ? prevWhy : '')) : '';
     if (prev !== state || label) {
-      this.rx.gateHistory.push({ t, state, label });
+      this.rx.gateHistory.push({ t, state, label, why: this.rx.gateWhy });
+    }
+  }
+
+  /**
+   * Note the payload version of the assistant's stream. A change while streaming
+   * starts a new counter sequence (the slot time base carries on) and leaves a
+   * mark on the verify lane; leaving version 2 ends the coverage credit track.
+   */
+  _setRxVersion(version, t) {
+    const prev = this.rx.version;
+    if (prev === version) {
+      return;
+    }
+    this.rx.version = version;
+    if (prev !== null || version === 2) {
+      this.rx.hashesPerBis = protoInfo(version).defaultWindows;
+    }
+    if (prev !== null) {
+      this.rx.ucRef = null;
+      this.rx.s0CConst = null;
+      this.rx.versionMarks.push({ t, v: version });
+      // The hash readout must not show the old version's hashes next to a payload
+      // of the new one.
+      this.rx.lastPaHashes = [];
+      this.rx.lastRxHashes = [];
+    }
+    if (version !== 2 && this.rx.credit !== null) {
+      this.rx.creditTrack.push({ t, v: null });
+      this.rx.credit = null;
+    }
+  }
+
+  /**
+   * Record the version 2 coverage credit (0..10) at time t.
+   */
+  _noteCredit(value, t) {
+    const prev = this.rx.credit;
+    this.rx.credit = value;
+    const track = this.rx.creditTrack;
+    if (track.length === 0 || track[track.length - 1].v !== value) {
+      track.push({ t, v: value });
+    }
+    if (this.rx.creditMin === null || value < this.rx.creditMin) {
+      this.rx.creditMin = value;
+    }
+    if (value === 0 && prev !== 0) {
+      this.rx.creditOutCount += 1;
     }
   }
 
@@ -716,6 +1009,40 @@ export class ScopeModel {
           this.rx.cvTotal = 0;
           this.rx.cryptoErrActive = false;
         }
+      } else if (kind === 'credit') {
+        // The coverage credit after a decrease, or as it rises from 0 to 1. Only a
+        // version 2 stream logs it.
+        const d = decodeEvent(ev);
+        if (d.credit !== null) {
+          if (this.rx.version === null) {
+            this._setRxVersion(2, t);
+          }
+          if (this.rx.version === 2) {
+            this._noteCredit(d.credit, t);
+          }
+        }
+      } else if (kind === 'version') {
+        // The stream switched payload version.
+        const d = decodeEvent(ev);
+        if (d.version !== null) {
+          this._setRxVersion(d.version, t);
+        }
+      }
+      return;
+    }
+
+    if (ev.tag === 'STAT') {
+      // Every 10 s. A version 1 stream reports cr=10 crmin=10 crout=0, so the
+      // credit fields count only while the stream is version 2.
+      const d = decodeEvent(ev);
+      if (this.rx.version === 2 && d.credit !== null) {
+        this._noteCredit(d.credit, t);
+        if (d.creditMin !== null) {
+          this.rx.creditMin = d.creditMin;
+        }
+        if (d.creditOut !== null) {
+          this.rx.creditOutCount = d.creditOut;
+        }
       }
       return;
     }
@@ -727,11 +1054,17 @@ export class ScopeModel {
         const rxChunk = parseHashList(f.rx);
         const rawOff = f.i !== undefined ? Number.parseInt(f.i, 10) : 0;
         const offset = Number.isFinite(rawOff) && rawOff >= 0 ? rawOff : 0;
+        // Hashes have 8 hex digits in version 1 and 16 in version 2. The line has no
+        // `v=`, so that length ties it to a payload of its own version: hashes of
+        // the 2 versions are never merged or compared.
+        const hexLen = hashHexLen(paChunk) || hashHexLen(rxChunk) || protoInfo(1).hashHexLen;
+        const missing = '-'.repeat(hexLen);
+        const pendKey = `${hexLen}:${c}`;
 
         const mergeAt = (baseArr, chunk) => {
           const out = offset === 0 ? [] : baseArr.slice();
           while (out.length < offset) {
-            out.push('--------');
+            out.push(missing);
           }
           for (let k = 0; k < chunk.length; k += 1) {
             out[offset + k] = chunk[k];
@@ -739,11 +1072,11 @@ export class ScopeModel {
           return out;
         };
 
-        const prevPending = this.rx.pendingPayh.get(c);
+        const prevPending = this.rx.pendingPayh.get(pendKey);
         let targetBlk = null;
         for (let i = this.rx.verifyBlocks.length - 1; i >= 0; i -= 1) {
           const blk = this.rx.verifyBlocks[i];
-          if (!blk.isAlert && blk.c === c && t - blk.tr < 500) {
+          if (!blk.isAlert && blk.c === c && t - blk.tr < 500 && protoInfo(blk.v).hashHexLen === hexLen) {
             targetBlk = blk;
             break;
           }
@@ -754,12 +1087,12 @@ export class ScopeModel {
         const pa = mergeAt(basePa, paChunk);
         const rx = mergeAt(baseRx, rxChunk);
 
-        this.rx.pendingPayh.set(c, { pa, rx, t });
+        this.rx.pendingPayh.set(pendKey, { pa, rx, t });
         if (targetBlk) {
           targetBlk.paHashes = pa;
           targetBlk.rxHashes = rx;
         }
-        if (this.rx.lastPayC === c) {
+        if (this.rx.lastPayC === c && protoInfo(this.rx.lastPayV).hashHexLen === hexLen) {
           this.rx.lastPaHashes = pa;
           this.rx.lastRxHashes = rx;
         }
@@ -772,12 +1105,16 @@ export class ScopeModel {
       this.rx.bigSynced = true;
       this.rx.cryptoErrActive = false;
       const c = Number.parseInt(f.c, 10);
-      const res = f.res || 'OOOO';
+      const ts = Number.parseInt(f.ts, 10);
+      const pay = decodeEvent(ev);
+      const version = pay.version;
+      this._setRxVersion(version, t);
+      const res = f.res || (version === 2 ? 'OO' : 'OOOO');
       if (res.length > 0 && this.rx.numBis > 0 && res.length % this.rx.numBis === 0) {
         this.rx.hashesPerBis = res.length / this.rx.numBis;
       }
       const sduMs = this.getSduIntervalMs();
-      const framesPerPay = this.getFramesPerPayload(res.length);
+      const framesPerPay = this.getFramesPerPayload(res.length, version);
       const payPeriodMs = framesPerPay * sduMs;
       if (this.rx.lastFramesPerPay !== null && this.rx.lastFramesPerPay !== framesPerPay) {
         this._resetSlotCalibration();
@@ -797,9 +1134,12 @@ export class ScopeModel {
         if (Number.isFinite(v)) this.rx.cvTotal = v;
       }
 
-      const unwrappedC = Number.isFinite(c) ? unwrapCounter16(c, this.rx.lastUnwrappedC) : null;
+      // Unwrap the on-air counter next to the previous payload (8 bits in version 2).
+      const unwrappedC = Number.isFinite(c)
+        ? unwrapPayloadCounter(c, ts, this.rx.ucRef, version)
+        : null;
       if (unwrappedC !== null) {
-        this.rx.lastUnwrappedC = unwrappedC;
+        this.rx.ucRef = { uc: unwrappedC, ts };
       }
 
       // Slot-calibrated placement (immune to non-100ms PA/audio beat jitter).
@@ -877,28 +1217,46 @@ export class ScopeModel {
         slotStart -= shift;
       }
 
-      const payh = Number.isFinite(c) ? this.rx.pendingPayh.get(c) : null;
+      const pendKey = `${protoInfo(version).hashHexLen}:${c}`;
+      const payh = Number.isFinite(c) ? this.rx.pendingPayh.get(pendKey) : null;
       if (payh) {
-        this.rx.pendingPayh.delete(c);
+        this.rx.pendingPayh.delete(pendKey);
       }
 
+      const rows = res.length > 0 && this.rx.numBis > 0 && res.length % this.rx.numBis === 0
+        ? this.rx.numBis
+        : 1;
       const block = {
         segmentId: this.rx.s0SegmentId,
         slotStart,
         slotEnd,
         tr: t,
         c: Number.isFinite(c) ? c : 0,
+        uc: unwrappedC,
+        ts: Number.isFinite(ts) ? ts : null,
+        v: version,
+        n: Math.max(1, Math.round(res.length / rows)),
+        numBis: rows,
+        key: payloadKey(version, ts, c),
         res,
         isAlert: false,
         alertKind: '',
         paHashes: payh ? payh.pa : [],
         rxHashes: payh ? payh.rx : [],
+        credit: pay.credit,
+        txBlock: null,
       };
       this.rx.verifyBlocks.push(block);
+      this._pairRxBlock(block);
+      if (pay.credit !== null) {
+        this._noteCredit(pay.credit, t);
+      }
 
       this.rx.lastPayT = t;
       this.rx.lastPayC = block.c;
+      this.rx.lastPayV = version;
       this.rx.lastPayRes = res;
+      this.rx.lastTxHashes = block.txBlock ? block.txBlock.hashes : [];
       if (payh) {
         this.rx.lastPaHashes = payh.pa;
         this.rx.lastRxHashes = payh.rx;
@@ -933,9 +1291,22 @@ export class ScopeModel {
       // anchored directly to real A ALR arrival time (E = payload alert, F = frozen PA).
       if (kind === 'replay' || kind === 'frozen_pa' || kind === 'signature' || kind === 'broadcast_id' || kind === 'malformed') {
         const ch = kind === 'frozen_pa' ? 'F' : 'E';
-        const nCells = Math.max(1, Math.min(8, Math.round((this.rx.hashesPerBis || 4) * (this.rx.numBis || 1))));
+        // The alert's payload version sizes its block: `v=2` when the assistant knew
+        // it, version 1 without it, and the stream's version for `malformed` (which
+        // never has one). An alert never changes the stream's version: a replayed
+        // payload may be of the other one.
+        const alert = decodeEvent(ev);
+        const streamV = this.rx.version === 2 ? 2 : 1;
+        const alertV = alert.versionKnown ? alert.version : streamV;
+        const rows = Math.max(1, this.rx.numBis || 1);
+        const windows = alertV === streamV
+          ? (this.rx.hashesPerBis || protoInfo(alertV).defaultWindows)
+          : protoInfo(alertV).defaultWindows;
+        const nCells = Math.max(1, Math.min(8, Math.round(windows * rows)));
         const res = ch.repeat(nCells);
-        const payPeriodMs = this.getPayloadPeriodMs();
+        const payPeriodMs = alertV === streamV
+          ? this.getPayloadPeriodMs(null, alertV)
+          : protoInfo(alertV).framesPerWindow * windows * this.getSduIntervalMs();
         // Avoid duplicating an identical alert block within 90ms.
         const prev = this.rx.verifyBlocks.length > 0 ? this.rx.verifyBlocks[this.rx.verifyBlocks.length - 1] : null;
         if (!prev || !prev.isAlert || prev.alertKind !== kind || t - prev.tr >= 90) {
@@ -944,11 +1315,19 @@ export class ScopeModel {
             slotEnd: t,
             tr: t,
             c: Number.isFinite(c) ? c : (this.rx.lastPayC ?? 0),
+            uc: null,
+            ts: null,
+            v: alertV,
+            n: nCells % rows === 0 ? nCells / rows : nCells,
+            numBis: nCells % rows === 0 ? rows : 1,
+            key: null,
             res,
             isAlert: true,
             alertKind: kind,
             paHashes: [],
             rxHashes: [],
+            credit: null,
+            txBlock: null,
           });
         }
       }
@@ -976,7 +1355,15 @@ export class ScopeModel {
       } else if (act === 'deauth' && (bud === '-' || this.rx.gateState !== 'DEAUTH')) {
         if (this.rx.gateEnabled) {
           this.rx.deauthPendingReauth = true;
-          this._setGateState('DEAUTH', t, 'DEAUTH');
+          // The gate-level line tells why: `why=alert|tamper`, or `why=credit` when the
+          // version 2 coverage credit ran out (1 s of audio played unverified).
+          const why = bud === '-' ? (f.why || '').toLowerCase() : '';
+          if (why === 'credit') {
+            this.rx.creditDeauths += 1;
+            this._setGateState('DEAUTH', t, 'DEAUTH · CREDIT', why);
+          } else {
+            this._setGateState('DEAUTH', t, 'DEAUTH', why);
+          }
         }
       } else if (act === 'reauth' && (bud === '-' || this.rx.gateState !== 'AUTH')) {
         const why = (f.why || '').toLowerCase();
@@ -1278,9 +1665,31 @@ export class ScopeModel {
     pruneArray(this.tx.paBlocks, 'endT', 400);
     pruneArray(this.tx.faultSpans, 'endT', 400);
     pruneArray(this.tx.freezeSpans, 'endT', 400);
+    pruneArray(this.tx.protoMarks, 't', 400);
     pruneArray(this.rx.verifyBlocks, 'tr', 400);
+    pruneArray(this.rx.versionMarks, 't', 400);
     pruneArray(this.audio.samples, 't', 3200);
     pruneArray(this.audio.gatedMuteSpans, 'endT', 400);
+
+    // Coverage credit steps: keep the last one before the window start as its anchor.
+    const credit = this.rx.creditTrack;
+    while (credit.length > 1 && credit[1].t < oldCutoff) {
+      credit.shift();
+    }
+    if (paused && credit.length > 400 && liveCutoff > pauseKeepEnd) {
+      let gapStart = -1;
+      let gapEnd = -1;
+      for (let j = 1; j < credit.length; j += 1) {
+        const tv = credit[j].t;
+        if (tv > pauseKeepEnd && tv < liveCutoff) {
+          if (gapStart === -1) gapStart = j;
+          gapEnd = j + 1;
+        }
+      }
+      if (gapStart !== -1 && gapEnd - gapStart > 1) {
+        credit.splice(gapStart, gapEnd - gapStart - 1);
+      }
+    }
 
     // Keep at least one gate history anchor before the window start.
     while (this.rx.gateHistory.length > 2 && this.rx.gateHistory[1].t < oldCutoff) {

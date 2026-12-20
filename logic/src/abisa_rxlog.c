@@ -18,18 +18,32 @@
 
 #include "abisa/abisa_rxlog.h"
 
-static void fmt_hash4(char out[9], const uint8_t h[ABISA_HASH_LEN])
+/* A hash as hex digits: 8 for version 1, 16 for version 2; dashes if there is none. */
+static size_t put_hash(char *out, const uint8_t *h, unsigned int len)
 {
-	snprintf(out, 9, "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
+	for (unsigned int k = 0; k < len; k++) {
+		if (h != NULL) {
+			snprintf(&out[2u * k], 3, "%02x", h[k]);
+		} else {
+			out[2u * k] = '-';
+			out[2u * k + 1u] = '-';
+		}
+	}
+	return 2u * len;
 }
 
 int abisa_rxlog_hashes(char *buf, size_t size, const struct abisa_verifier *v,
 		      const struct abisa_event *ev, int start)
 {
+	const bool v2 = ev != NULL && ev->version == ABISA_VERSION_2;
+	const unsigned int hl = v2 ? ABISA_V2_HASH_LEN : ABISA_V1_HASH_LEN;
+	const int per_line = v2 ? (int)ABISA_RXLOG_V2_HASHES_PER_LINE
+				: (int)ABISA_RXLOG_HASHES_PER_LINE;
 	int n = ev != NULL ? (int)ev->hashes_per_bis : 0;
 	int nh = ev != NULL ? (int)ev->num_bis * n : 0;
-	char pa_s[ABISA_RXLOG_HASHES_PER_LINE * 9u];
-	char rx_s[ABISA_RXLOG_HASHES_PER_LINE * 9u];
+	/* 6 hashes of 8 digits or 4 of 16, commas between, and the NUL (+1 spare for snprintf). */
+	char pa_s[ABISA_RXLOG_V2_HASHES_PER_LINE * 17u + 2u];
+	char rx_s[ABISA_RXLOG_V2_HASHES_PER_LINE * 17u + 2u];
 	size_t pa_pos = 0, rx_pos = 0;
 	int cnt = 0;
 
@@ -40,18 +54,17 @@ int abisa_rxlog_hashes(char *buf, size_t size, const struct abisa_verifier *v,
 		}
 		return 0;
 	}
-	if (nh > (int)ABISA_MAX_HASHES) {
-		nh = (int)ABISA_MAX_HASHES;
+	if (nh > (int)abisa_max_hashes(ev->version)) {
+		nh = (int)abisa_max_hashes(ev->version);
 	}
 	if (start >= nh) {
 		buf[0] = '\0';
 		return 0;
 	}
-	for (int idx = start; idx < nh && cnt < (int)ABISA_RXLOG_HASHES_PER_LINE; idx++, cnt++) {
-		const uint8_t *ph = &ev->pa_hashes[(size_t)idx * ABISA_HASH_LEN];
-		uint8_t rh[ABISA_HASH_LEN];
-		char one[9];
-		bool have_rx = false;
+	for (int idx = start; idx < nh && cnt < per_line; idx++, cnt++) {
+		const uint8_t *ph = &ev->pa_hashes[(size_t)idx * hl];
+		const uint8_t *rp = NULL;
+		uint8_t rh[ABISA_V1_HASH_LEN];
 		int b = idx / n;
 		int w = idx % n;
 
@@ -59,31 +72,27 @@ int abisa_rxlog_hashes(char *buf, size_t size, const struct abisa_verifier *v,
 			pa_s[pa_pos++] = ',';
 			rx_s[rx_pos++] = ',';
 		}
-		fmt_hash4(one, ph);
-		for (int k = 0; k < 8; k++) {
-			pa_s[pa_pos++] = one[k];
-		}
+		pa_pos += put_hash(&pa_s[pa_pos], ph, hl);
 		if (ev->results[idx] == ABISA_H_OK) {
-			memcpy(rh, ph, ABISA_HASH_LEN);
-			have_rx = true;
+			rp = ph;
+		} else if (v2) {
+			/* The hash of the frames where the window was looked for, if any. */
+			if (ev->rx_hashes != NULL && (ev->rx_mask & ((uint32_t)1 << idx)) != 0u) {
+				rp = &ev->rx_hashes[(size_t)idx * hl];
+			}
 		} else if (v != NULL && ev->placed && w < (int)ABISA_MAX_HASHES) {
-			int64_t slot = ev->start_slot + (int64_t)ABISA_FRAMES_PER_WINDOW * w +
+			int64_t slot = ev->start_slot + (int64_t)ABISA_V1_FRAMES_PER_WINDOW * w +
 				       (int64_t)ev->win_shift[w];
 
-			have_rx = abisa_verifier_window_hash(v, (uint8_t)b, slot, rh);
+			if (abisa_verifier_window_hash(v, (uint8_t)b, slot, rh)) {
+				rp = rh;
+			}
 		}
-		if (have_rx) {
-			fmt_hash4(one, rh);
-		} else {
-			snprintf(one, sizeof(one), "--------");
-		}
-		for (int k = 0; k < 8; k++) {
-			rx_s[rx_pos++] = one[k];
-		}
+		rx_pos += put_hash(&rx_s[rx_pos], rp, hl);
 	}
 	pa_s[pa_pos] = '\0';
 	rx_s[rx_pos] = '\0';
-	if (nh > (int)ABISA_RXLOG_HASHES_PER_LINE) {
+	if (nh > per_line) {
 		snprintf(buf, size, "c=%u i=%d pa=%s rx=%s", (unsigned int)ev->counter, start, pa_s,
 			 rx_s);
 	} else {
@@ -129,16 +138,24 @@ const char *abisa_rxlog_event(char *buf, size_t size, const struct abisa_event *
 		} else {
 			snprintf(s0, sizeof(s0), "-");
 		}
-		snprintf(buf, size, "c=%u ts=%lu lag=%04x s0=%s d=%d res=%s ok=%lu tam=%lu cv=%lu",
-			 (unsigned int)ev->counter, (unsigned long)ev->timestamp,
-			 (unsigned int)ev->lag_field, s0, ev->placed ? (int)ev->shift : 0, res,
-			 (unsigned long)c->hashes_ok, (unsigned long)c->hashes_tamper,
-			 (unsigned long)c->hashes_cant);
+		int len = snprintf(buf, size,
+				   "c=%u ts=%lu lag=%04x s0=%s d=%d res=%s ok=%lu tam=%lu cv=%lu",
+				   (unsigned int)ev->counter, (unsigned long)ev->timestamp,
+				   (unsigned int)ev->lag_field, s0, ev->placed ? (int)ev->shift : 0,
+				   res, (unsigned long)c->hashes_ok,
+				   (unsigned long)c->hashes_tamper, (unsigned long)c->hashes_cant);
+
+		/* Version 2: its 8-bit counter, and the coverage credit after this payload. */
+		if (ev->version == ABISA_VERSION_2 && len > 0 && (size_t)len < size) {
+			snprintf(buf + len, size - (size_t)len, " v=2 cr=%u",
+				 (unsigned int)ev->credit);
+		}
 		return "PAY";
 	}
 	case ABISA_EV_ALERT:
-		snprintf(buf, size, "kind=%s c=%u w=%u n=%ld", abisa_alert_str(ev->alert),
-			 (unsigned int)ev->counter, (unsigned int)ev->window, (long)ev->frames);
+		snprintf(buf, size, "kind=%s c=%u w=%u n=%ld%s", abisa_alert_str(ev->alert),
+			 (unsigned int)ev->counter, (unsigned int)ev->window, (long)ev->frames,
+			 ev->version == ABISA_VERSION_2 ? " v=2" : "");
 		return "ALR";
 	case ABISA_EV_INFO:
 	default:
@@ -156,7 +173,8 @@ void abisa_rxlog_stat(char *buf, size_t size, const struct abisa_counts *c)
 	}
 	snprintf(buf, size,
 		 "ok=%lu tam=%lu cv=%lu loss=%lu slip=%lu gap=%lu nof=%lu amb=%lu unr=%lu unp=%lu "
-		 "alr=%lu slips=%lu gaps=%lu pay=%lu rep=%lu first_ok_ms=%lld",
+		 "alr=%lu slips=%lu gaps=%lu pay=%lu rep=%lu first_ok_ms=%lld cr=%u crmin=%u "
+		 "crout=%lu",
 		 (unsigned long)c->hashes_ok, (unsigned long)c->hashes_tamper,
 		 (unsigned long)c->hashes_cant, (unsigned long)c->by_result[ABISA_H_LOSS],
 		 (unsigned long)c->by_result[ABISA_H_SLIP], (unsigned long)c->by_result[ABISA_H_GAP],
@@ -165,5 +183,7 @@ void abisa_rxlog_stat(char *buf, size_t size, const struct abisa_counts *c)
 		 (unsigned long)c->by_result[ABISA_H_UNRESOLVED],
 		 (unsigned long)c->by_result[ABISA_H_UNPLACED], alerts, (unsigned long)c->slips,
 		 (unsigned long)c->gaps, (unsigned long)c->payloads, (unsigned long)c->repeats,
-		 (long long)(c->first_ok_us < 0 ? -1 : c->first_ok_us / 1000));
+		 (long long)(c->first_ok_us < 0 ? -1 : c->first_ok_us / 1000),
+		 (unsigned int)c->credit, (unsigned int)c->credit_min,
+		 (unsigned long)c->credit_out);
 }

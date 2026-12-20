@@ -25,9 +25,11 @@
 #define AD_SVC_DATA16    0x16u
 #define AD_MSD           0xFFu
 #define UUID_BASIC_AUDIO 0x1851u
-/* AD length and type, company, version, Broadcast ID, timestamp, counter. */
+/*
+ * AD length and type, company, version, Broadcast ID, timestamp, counter (2
+ * octets in version 1; 1 octet and the reserved octet in version 2).
+ */
 #define IDENT_LEN   14u
-#define COUNTER_OFF 12u
 #define PH_ZERO_OFF 4u /* the placeholder's zero fill starts after its company ID */
 #define CONFIRM_REF 2u /* identical sightings in a row that make a first reference */
 #define CONFIRM_NEW 3u /* ... that replace one */
@@ -308,16 +310,28 @@ static bool is_zero_filled(const uint8_t *p, size_t n)
 	return true;
 }
 
+/* A well-formed payload AD of version 1 or 2. */
 static bool is_payload_msd(const uint8_t *ad, size_t len)
 {
-	if (len < ABISA_AD_SIZE(1, 1) || ad[ABISA_OFF_VERSION] != ABISA_VERSION) {
+	if (len < ABISA_V1_AD_SIZE(1, 1) || !abisa_version_supported(ad[ABISA_OFF_VERSION])) {
 		return false;
 	}
-	uint8_t b = ad[ABISA_OFF_NUM_BIS];
-	uint8_t n = ad[ABISA_OFF_NUM_HASH];
+	const uint8_t version = ad[ABISA_OFF_VERSION];
+	const uint8_t b = ad[ABISA_OFF_NUM_BIS];
+	const uint8_t n = ad[ABISA_OFF_NUM_HASH];
 
-	return b >= 1u && n >= 1u && (unsigned int)b * n <= ABISA_MAX_HASHES &&
-	       len == ABISA_AD_SIZE(b, n);
+	if (version == ABISA_VERSION_2 && ad[ABISA_OFF_V2_RESERVED] != 0u) {
+		return false;
+	}
+	return b >= 1u && n >= 1u && (unsigned int)b * n <= abisa_max_hashes(version) &&
+	       len == abisa_ad_size(version, b, n);
+}
+
+/* The counter of a payload AD as sent: 16 bits in version 1, 8 in version 2. */
+static int32_t msd_counter(const uint8_t *ad)
+{
+	return ad[ABISA_OFF_VERSION] == ABISA_VERSION_2 ? (int32_t)ad[ABISA_OFF_COUNTER]
+							: (int32_t)get_le16(&ad[ABISA_OFF_COUNTER]);
 }
 
 size_t abisa_paw_report(struct abisa_pawatch *w, const uint8_t *data, size_t len,
@@ -352,7 +366,7 @@ size_t abisa_paw_report(struct abisa_pawatch *w, const uint8_t *data, size_t len
 			   (ABISA_COMPANY_ID != ABISA_COMPANY_PLACEHOLDER ||
 			    is_payload_msd(&data[msd.off], msd.len))) {
 			msd_kind = MSD_PAYLOAD;
-			counter = get_le16(&data[msd.off + COUNTER_OFF]);
+			counter = msd_counter(&data[msd.off]);
 		}
 	}
 	if (base_check(w, data, len, counter, out, max, &n_out) &&
@@ -448,7 +462,7 @@ int32_t abisa_paw_payload_counter(const uint8_t *data, size_t len)
 	    is_zero_filled(&data[msd.off + PH_ZERO_OFF], msd.len - PH_ZERO_OFF)) {
 		return -1;
 	}
-	return get_le16(&data[msd.off + COUNTER_OFF]);
+	return msd_counter(&data[msd.off]);
 }
 
 static void append(char *buf, size_t size, size_t *pos, const char *fmt, ...)

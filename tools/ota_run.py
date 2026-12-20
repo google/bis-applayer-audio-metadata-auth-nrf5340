@@ -18,6 +18,11 @@
 Captures broadcaster (TX), assistant (ASST), and optional black-box peer logs in
 parallel while driving timed `abisa ...` shell commands for bring-up and OTA
 test suites (see docs/bringup.md).
+
+`--proto 1|2` selects the payload version on the broadcaster before the run (`abisa proto`).
+The summary then tells that version and whether the broadcaster's log shows it. When the
+captured logs hold version 2 lines, the summary also names the payload versions seen and
+gives the assistant's coverage credit figures.
 """
 
 from __future__ import annotations
@@ -27,12 +32,15 @@ import json
 import os
 import pathlib
 import pty
+import re
 import select
 import sys
 import termios
 import threading
 import time
-from typing import TextIO
+from typing import Iterable, TextIO
+
+import abisa_log
 
 
 BAUD_MAP = {
@@ -67,7 +75,8 @@ PRESET_SUITES: dict[str, list[tuple[float, str, str]]] = {
         (0.5, "asst", "abisa status"),
     ],
     "bringup_benign": [
-        (0.5, "tx", "abisa fault version 2 3"),
+        # A version no assistant takes: neither 1 nor 2 (the broadcaster refuses those).
+        (0.5, "tx", "abisa fault version 3 3"),
         (4.0, "tx", "abisa fault suspend 1"),
         (3.0, "tx", "abisa fault slip late 2"),
         (3.0, "tx", "abisa fault slip early 2"),
@@ -79,6 +88,94 @@ PRESET_SUITES: dict[str, list[tuple[float, str, str]]] = {
         (2.0, "asst", "abisa status"),
     ],
 }
+
+# With --proto 2 the preset suites fit a version 2 stream. There an early slip is not benign:
+# its frames were hashed but never sent, and the assistant reports them as missing frames. So
+# it leaves bringup_benign and joins bringup_faults, with the fault that only version 2 has
+# ("malformed rsv": the reserved octet 13 is not 0x00).
+V2_EARLY_SLIP = "abisa fault slip early 2"
+V2_MORE_FAULTS: list[tuple[float, str, str]] = [
+    (3.0, "tx", "abisa fault malformed rsv"),
+    (3.0, "tx", V2_EARLY_SLIP),
+]
+
+# --proto: seconds before `abisa proto` is sent (the captures start first).
+PROTO_LEAD_S = 0.2
+
+PROTO_REPLY_RE = re.compile(r"payload version (\d+)")
+
+
+def suite_steps(name: str, proto: int | None) -> list[tuple[float, str, str]]:
+    """Steps of a preset suite, as they fit the payload version selected with --proto."""
+    steps = list(PRESET_SUITES[name])
+    if proto != 2:
+        return steps
+    if name == "bringup_benign":
+        steps = [step for step in steps if step[2] != V2_EARLY_SLIP]
+    elif name == "bringup_faults":
+        # Ahead of the 2 status commands that end the suite.
+        steps[-2:-2] = V2_MORE_FAULTS
+    return steps
+
+
+def proto_shown(tx_log: pathlib.Path) -> int | None:
+    """Payload version that the broadcaster's log shows after the first `abisa proto` command.
+
+    The broadcaster's reply to the command tells it ("payload version <n> ..."). Without a
+    reply (a build that has no such command, or a switch it refused), the last payload line
+    after the command tells it: `v=2`, or version 1 without `v=`. None when the log has
+    neither. A second `abisa proto` command ends the search.
+    """
+    reply: int | None = None
+    payload: int | None = None
+    sent = False
+    with tx_log.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            if raw.startswith("# HOST ") and " CMD abisa proto" in raw:
+                if sent:
+                    break
+                sent = True
+            elif sent:
+                match = PROTO_REPLY_RE.search(raw)
+                if match and reply is None:
+                    reply = int(match.group(1))
+                ev = abisa_log.parse_line(raw)
+                if ev is not None and ev.side == "T" and ev.tag == "PAY":
+                    if ev.fields.get("flt") != "replay":
+                        stated = ev.fields.get("v", "")
+                        payload = int(stated) if stated.isascii() and stated.isdigit() else 1
+    return reply if reply is not None else payload
+
+
+def log_figures(out_dir: pathlib.Path, names: Iterable[str], always: bool) -> dict[str, object]:
+    """Payload versions and version 2 coverage credit figures of the captured logs.
+
+    payload_versions: the versions of the payload lines in the broadcaster's and in the
+    assistant's log. credit and gate_deauths_by_why (when the assistant's log has version 2
+    lines): the lowest credit, the times it reached 0, and the deauthentications by cause,
+    those for the credit apart from those for alerts and tamper verdicts.
+
+    Empty when the logs hold no version 2 line, unless always is set: the summary of a
+    version 1 run stays as it was.
+    """
+    seen: dict[str, list[int]] = {}
+    figures: dict[str, object] = {"payload_versions": seen}
+    for name in names:
+        if name not in {"tx", "asst"}:
+            continue
+        summary = abisa_log.summarize(abisa_log.parse_file(out_dir / f"{name}.log"))
+        seen[name] = [
+            ver
+            for ver, part in sorted(summary.versions.items())
+            if (part.tx_payloads if name == "tx" else part.rx_payloads)
+        ]
+        part2 = summary.versions.get(2)
+        if name == "asst" and part2 is not None and (part2.rx_payloads or part2.has_credit()):
+            figures["credit"] = part2.credit_dict()
+            figures["gate_deauths_by_why"] = part2.rx_gate_deauths_by_why
+    if always or "credit" in figures or any(2 in vers for vers in seen.values()):
+        return figures
+    return {}
 
 
 def configure_raw_tty(fd: int, baud: int) -> None:
@@ -269,6 +366,24 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Custom step '<delay_s>:<tx|asst>:<command>' (repeatable)",
     )
+    parser.add_argument(
+        "--proto",
+        type=int,
+        choices=(1, 2),
+        help="Payload version to select on the broadcaster before the steps: sends "
+        "'abisa proto <n>' (1: 4 hashes per BIS, each over 50ms; 2: 2 hashes per BIS, each "
+        "over 100ms, and the coverage credit). With 2, the preset suites fit a version 2 "
+        "stream: the early slip, which raises an alert there, moves from bringup_benign to "
+        "bringup_faults, which also gets 'malformed rsv'. Default: the broadcaster keeps "
+        "its version",
+    )
+    parser.add_argument(
+        "--proto-settle",
+        type=float,
+        default=2.0,
+        help="Seconds between 'abisa proto' and the first step, for the assistant to verify "
+        "the new version (default 2.0)",
+    )
     parser.add_argument("--duration", type=float, default=5.0, help="Tail capture seconds")
     parser.add_argument("--out-dir", required=True, type=pathlib.Path, help="Output directory")
     parser.add_argument("--selftest", action="store_true", help="Run local PTY loopback self-test")
@@ -279,6 +394,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.tx_pty is None and args.asst_pty is None:
         parser.error("At least one of --tx-pty or --asst-pty is required (or pass --selftest)")
+    if args.proto is not None and args.tx_pty is None:
+        parser.error("--proto needs --tx-pty: the payload version is selected on the broadcaster")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ports: dict[str, PortCapture] = {}
@@ -298,8 +415,11 @@ def main(argv: list[str] | None = None) -> int:
             cap.start()
 
         steps: list[tuple[float, str, str]] = []
+        if args.proto is not None:
+            steps.append((PROTO_LEAD_S, "tx", f"abisa proto {args.proto}"))
+            steps.append((max(0.0, args.proto_settle), "tx", ""))
         if args.suite:
-            steps.extend(PRESET_SUITES[args.suite])
+            steps.extend(suite_steps(args.suite, args.proto))
         for raw_step in args.step:
             steps.append(parse_step(raw_step))
 
@@ -316,16 +436,36 @@ def main(argv: list[str] | None = None) -> int:
             cap.close()
             summary_lines[name] = cap.lines_captured
 
-    meta = {
+    meta: dict[str, object] = {
         "suite": args.suite,
         "elapsed_s": elapsed_s,
         "lines_captured": summary_lines,
     }
+    # A version 1 run without --proto keeps the summary above as it is.
+    meta.update(log_figures(args.out_dir, ports, args.proto is not None))
+    status = 0
+    if args.proto is not None:
+        shown = proto_shown(args.out_dir / "tx.log")
+        meta["proto"] = args.proto
+        meta["proto_confirmed"] = None if shown is None else shown == args.proto
+        if shown is None:
+            print(
+                "ota_run: the broadcaster's log shows neither a reply to 'abisa proto' nor a "
+                "payload line, so its payload version is not confirmed",
+                file=sys.stderr,
+            )
+        elif shown != args.proto:
+            print(
+                f"ota_run: the broadcaster's log shows payload version {shown}, not the "
+                f"version {args.proto} asked for with --proto",
+                file=sys.stderr,
+            )
+            status = 1
     (args.out_dir / "session.json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     print(json.dumps(meta, sort_keys=True))
-    return 0
+    return status
 
 
 if __name__ == "__main__":

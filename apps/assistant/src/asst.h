@@ -100,6 +100,8 @@ bool asst_pipe_crypto_ok(void);
 int asst_gate_init(void);
 void asst_gate_source(bool have);
 void asst_gate_payload(bool fully_verified, bool tampered);
+/* The verifier's version 2 coverage credit, 0..10: at 0 the buds are deauthenticated. */
+void asst_gate_credit(uint8_t credit);
 void asst_gate_alert(void);
 void asst_gate_tick(void);
 bool asst_gate_deauthenticated(void);

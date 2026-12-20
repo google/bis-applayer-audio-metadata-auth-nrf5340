@@ -33,4 +33,5 @@ target_include_directories(app PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/src
   ${ABISA_CORE_INCLUDE_DIRS}
   ${ABISA_CRYPTO_INCLUDE_DIRS}
+  ${ABISA_ROOT}/tests/vectors
 )

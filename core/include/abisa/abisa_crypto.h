@@ -32,13 +32,21 @@ struct abisa_crypto {
 	 * with an all-zero key over the concatenated parts. Unkeyed all-zero-key
 	 * 4-octet AES-128-CMAC is an intentional v1 choice (AES-128, the block
 	 * cipher under AES-CMAC, is widely available in Bluetooth Controllers, not
-	 * an implementation bug). See SECURITY.md for its threat-model limit and
-	 * the planned next-version salted truncated SHA-256 upgrade; changing from
-	 * CMAC to SHA in the next version is transparent to the underlying
-	 * Bluetooth transport and architecture. Returns 0 on success.
+	 * an implementation bug). See SECURITY.md for its threat-model limit;
+	 * version 2 replaces it with the salted truncated SHA-256 below, a change
+	 * that is transparent to the underlying Bluetooth transport and
+	 * architecture. Returns 0 on success.
 	 */
 	int (*cmac4)(void *ctx, const struct abisa_buf *parts, size_t n_parts,
-		     uint8_t out[ABISA_HASH_LEN]);
+		     uint8_t out[ABISA_V1_HASH_LEN]);
+	/*
+	 * The ABISA v2 window hash primitive: the first 8 octets digest[0..7] of
+	 * SHA-256 (FIPS 180-4) over the concatenated parts, in the order SHA-256
+	 * outputs them (no byte swap). abisa_v2_window_hash() passes the 10-octet
+	 * salt and the window's 10 SDUs. Returns 0 on success.
+	 */
+	int (*sha256_8)(void *ctx, const struct abisa_buf *parts, size_t n_parts,
+			uint8_t out[ABISA_V2_HASH_LEN]);
 	/*
 	 * Ed25519 (RFC 8032, pure EdDSA). Returns 0 if valid, 1 if invalid,
 	 * negative on error.
@@ -49,6 +57,23 @@ struct abisa_crypto {
 	int (*ed25519_sign)(void *ctx, const uint8_t *msg, size_t len,
 			    uint8_t sig[ABISA_SIG_LEN]);
 };
+
+/*
+ * The 10-octet salt of a version 2 window hash, little-endian fields in
+ * transmission order: Broadcast_ID (3 octets), Timestamp (4), Counter (1),
+ * BIS_index (1, 1-based) and Window_index (1, 0 = oldest window).
+ */
+void abisa_v2_salt(uint8_t salt[ABISA_V2_SALT_LEN], uint32_t broadcast_id, uint32_t timestamp,
+		  uint8_t counter, uint8_t bis_index, uint8_t window_index);
+
+/*
+ * The version 2 hash of one window: SHA-256(salt || SDU_0 || ... || SDU_9),
+ * first 8 octets. frames holds the window's ABISA_V2_FRAMES_PER_WINDOW SDUs
+ * of one BIS in transmission order (400 octets in all for LC3 16_2_1, so 410
+ * octets are hashed). Returns 0 on success.
+ */
+int abisa_v2_window_hash(const struct abisa_crypto *c, const uint8_t salt[ABISA_V2_SALT_LEN],
+			const struct abisa_buf *frames, uint8_t out[ABISA_V2_HASH_LEN]);
 
 /* Sign an encoded AD in place (its signed region into its last 64 octets). */
 int abisa_sign_ad(const struct abisa_crypto *c, uint8_t *ad, size_t ad_len);
